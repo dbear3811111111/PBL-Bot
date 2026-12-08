@@ -664,6 +664,21 @@ def parse_color(text: str):
         return None
 
 
+async def place_team_role(g: discord.Guild, role: discord.Role):
+    """Moves a team role so it sits right above 🆓 Free Agent (and so below ⭐ Captain)."""
+    c = cfg(g.id)
+    fa = g.get_role(c["fa_role"] or 0) or discord.utils.get(g.roles, name="🆓 Free Agent")
+    if not fa:
+        return
+    target = fa.position + 1  # one spot above Free Agent; Captain and the rest shift up
+    if target >= g.me.top_role.position:
+        return  # the bot can only move roles below its own
+    try:
+        await role.edit(position=target, reason="Team roles go between Captain and Free Agent")
+    except discord.HTTPException:
+        pass
+
+
 async def create_team(g: discord.Guild, owner: discord.Member, name: str, team_color: discord.Color,
                       tag: Optional[str], made_by: discord.abc.User, color_label: str):
     """Makes the team. Returns the announcement embed, or an error message string."""
@@ -679,6 +694,7 @@ async def create_team(g: discord.Guild, owner: discord.Member, name: str, team_c
     try:
         role = await g.create_role(name=name, color=team_color, hoist=True, mentionable=True, reason="Team created")
         role_id = role.id
+        await place_team_role(g, role)
     except discord.HTTPException:
         pass
     crew_id = run("INSERT INTO crews (guild_id, name, tag, role_id, created_at) VALUES (?,?,?,?,?)",
