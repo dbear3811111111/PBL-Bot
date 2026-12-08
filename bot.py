@@ -73,6 +73,12 @@ db.executescript(
     """
 )
 db.commit()
+for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role"):
+    try:
+        db.execute(f"ALTER TABLE config ADD COLUMN {col} INTEGER")
+    except sqlite3.OperationalError:
+        pass  # already there
+db.commit()
 
 
 def q(sql, *args):
@@ -191,6 +197,40 @@ async def give_role(guild: discord.Guild, user_id: int, role_id: Optional[int], 
         pass
 
 
+async def sync_ranks(guild: discord.Guild, user_id: int):
+    """Give the member the league-wide role that matches their spot (Team Owner, Head Coach,
+    Captain, Player or Free Agent) and take away the others. Roles come from /setup quick."""
+    c = cfg(guild.id)
+    member = guild.get_member(user_id)
+    if not member:
+        return
+    m = membership(guild.id, user_id)
+    is_fa = q1("SELECT 1 FROM free_agents WHERE guild_id=? AND user_id=?", guild.id, user_id)
+    want = {
+        "owner_role": bool(m and m["rank"] == "captain"),
+        "coach_role": bool(m and m["rank"] == "coach"),
+        "captain_role": bool(m and m["rank"] == "co"),
+        "player_role": bool(m),
+        "fa_role": bool(is_fa and not m),
+    }
+    add, remove = [], []
+    for key, should in want.items():
+        role = guild.get_role(c[key]) if c[key] else None
+        if not role:
+            continue
+        if should and role not in member.roles:
+            add.append(role)
+        elif not should and role in member.roles:
+            remove.append(role)
+    try:
+        if add:
+            await member.add_roles(*add, reason="PBL rank sync")
+        if remove:
+            await member.remove_roles(*remove, reason="PBL rank sync")
+    except discord.HTTPException:
+        pass
+
+
 def buttons(*items) -> discord.ui.View:
     """items: (label, custom_id, style). Persistent buttons; handled in on_interaction."""
     v = discord.ui.View(timeout=None)
@@ -269,6 +309,164 @@ async def setup_season(interaction: discord.Interaction):
     await log(interaction.guild, "results_ch", e)
 
 
+# ---------------------------- /setup quick --------------------------------
+# Every channel quick setup builds. "ro" = members can read but not type (bot logs, rules...).
+# "cfg" = which bot log this channel is used for.
+LAYOUT = [
+    ("📌 ┃ WELCOME", [
+        ("👋・welcome", "ro", None, "Welcome to the Practical Basketball League!"),
+        ("📜・rules", "ro", None, "Server and league rules. Read before you play."),
+        ("✅・verification", "rw", None, "Verify to get access to the server."),
+    ]),
+    ("📢 ┃ IMPORTANT", [
+        ("📢・announcements", "ro", None, "Official PBL announcements."),
+        ("🔄・updates", "ro", None, "Server and bot updates."),
+        ("📊・polls", "ro", None, "Vote on league decisions."),
+        ("🎉・events", "ro", None, "Tournaments and events."),
+        ("🎁・giveaways", "ro", None, "Giveaways."),
+        ("🤡・wall-of-shame", "ro", None, "Hall of fame, but the other one."),
+    ]),
+    ("💬 ┃ COMMUNITY", [
+        ("💬・general", "rw", None, "Talk about anything."),
+        ("🤖・cmds", "rw", None, "Use bot commands here."),
+        ("🆓・free-agents", "rw", None, "Looking for a team? Use /fa join."),
+        ("🔁・trade", "rw", None, "Talk trades. Use /trade to propose one."),
+        ("🏪・market", "rw", None, "Buy, sell and trade."),
+    ]),
+    ("🏀 ┃ LEAGUE OPERATIONS", [
+        ("📝・transactions", "ro", "transactions_ch", "Signings, releases, trades and promotions."),
+        ("⚔️・team-wars", "ro", "wars_ch", "Scheduled and cancelled team wars."),
+        ("🏆・team-war-scores", "ro", "results_ch", "Final team war results."),
+        ("📈・power-rankings", "ro", None, "Weekly power rankings."),
+        ("📋・team-list", "ro", None, "Every team in the league."),
+        ("⚠️・team-strikes", "ro", None, "Team strikes and warnings."),
+        ("🔎・looking-for-game", "rw", None, "Find a team to play."),
+    ]),
+    ("🎫 ┃ SUPPORT", [
+        ("🎫・tickets", "rw", None, "Need help? Open a ticket."),
+        ("🏗️・make-a-team", "rw", None, "Want to start a team? Ask here."),
+    ]),
+    ("🚫 ┃ SUSPENSIONS", [
+        ("🚫・suspensions", "ro", None, "Current suspensions."),
+        ("📕・suspension-rules", "ro", None, "What gets you suspended."),
+        ("💸・bail", "rw", None, "Appeal a suspension."),
+    ]),
+    ("🛡️ ┃ STAFF", [
+        ("🛡️・staff-chat", "staff", None, "Staff only."),
+        ("📁・staff-logs", "staff", None, "Staff only."),
+    ]),
+]
+VOICE = ("🔊 ┃ VOICE", ["🔊 Lobby", "🎮 Gaming", "⚔️ Team War 1", "⚔️ Team War 2"])
+ROLES = [  # (config key, name, colour)
+    ("staff_role", "🛡️ PBL Staff", discord.Color.from_rgb(242, 201, 76)),
+    ("owner_role", "👑 Team Owner", discord.Color.from_rgb(240, 33, 58)),
+    ("coach_role", "📋 Head Coach", discord.Color.from_rgb(255, 122, 26)),
+    ("captain_role", "⭐ Captain", discord.Color.from_rgb(77, 163, 255)),
+    ("player_role", "🏀 Player", discord.Color.from_rgb(47, 162, 90)),
+    ("fa_role", "🆓 Free Agent", discord.Color.from_rgb(170, 170, 170)),
+]
+
+
+async def _get_or_make_role(guild, name, color):
+    role = discord.utils.get(guild.roles, name=name)
+    if role:
+        return role, False
+    return await guild.create_role(name=name, color=color, hoist=True, mentionable=True,
+                                   reason="PBL quick setup"), True
+
+
+@setup.command(name="quick", description="Build every PBL channel, category and role in one go")
+async def setup_quick(interaction: discord.Interaction):
+    g = interaction.guild
+    me = g.me
+    if not (me.guild_permissions.manage_channels and me.guild_permissions.manage_roles):
+        return await interaction.response.send_message(
+            "I need **Manage Channels** and **Manage Roles** to do this. Give my role those permissions and try again.",
+            ephemeral=True)
+    await interaction.response.defer(thinking=True)
+    cfg(g.id)
+    made_roles = made_channels = 0
+
+    # Roles (league-wide). Existing ones with the same name are reused.
+    roles = {}
+    for key, name, color in ROLES:
+        role, new = await _get_or_make_role(g, name, color)
+        roles[key] = role
+        made_roles += new
+        run(f"UPDATE config SET {key}=? WHERE guild_id=?", role.id, g.id)
+    staff = roles["staff_role"]
+
+    everyone = g.default_role
+    bot_ow = discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True,
+                                         read_message_history=True, manage_messages=True)
+    staff_ow = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+    perms = {
+        "rw": {me: bot_ow},
+        "ro": {everyone: discord.PermissionOverwrite(send_messages=False, add_reactions=True),
+               staff: staff_ow, me: bot_ow},
+        "staff": {everyone: discord.PermissionOverwrite(view_channel=False), staff: staff_ow, me: bot_ow},
+    }
+
+    created = {}
+    for cat_name, channels in LAYOUT:
+        cat = discord.utils.get(g.categories, name=cat_name)
+        if not cat:
+            cat = await g.create_category(cat_name, reason="PBL quick setup")
+        for ch_name, mode, cfg_key, topic in channels:
+            ch = discord.utils.get(cat.text_channels, name=ch_name)
+            if not ch:
+                ch = await g.create_text_channel(ch_name, category=cat, topic=topic,
+                                                 overwrites=perms[mode], reason="PBL quick setup")
+                made_channels += 1
+                created[ch_name] = ch
+            if cfg_key:
+                run(f"UPDATE config SET {cfg_key}=? WHERE guild_id=?", ch.id, g.id)
+
+    vcat = discord.utils.get(g.categories, name=VOICE[0]) or await g.create_category(VOICE[0], reason="PBL quick setup")
+    for vc in VOICE[1]:
+        if not discord.utils.get(vcat.voice_channels, name=vc):
+            await g.create_voice_channel(vc, category=vcat, reason="PBL quick setup")
+            made_channels += 1
+
+    # Starter posts, only in channels made just now
+    if "👋・welcome" in created:
+        e = embed("🏀 Welcome to the Practical Basketball League!",
+                  "The home of competitive **Practical Basketball** team wars.\n\n"
+                  "**Getting started**\n"
+                  "📜 Read the rules\n"
+                  "🆓 No team? Run `/fa join` so teams can find you\n"
+                  "🏗️ Want your own team? Run `/team create`\n"
+                  "⚔️ Challenge other teams with `/war challenge`\n\n"
+                  "Good luck and have fun! 🎄")
+        await created["👋・welcome"].send(embed=e)
+    if "📜・rules" in created:
+        e = embed("📜 PBL Rules",
+                  "**1.** Be respectful. No harassment, slurs or hate.\n"
+                  "**2.** No cheating, exploiting or alt accounts in team wars.\n"
+                  "**3.** Report scores honestly. Fake scores mean strikes.\n"
+                  "**4.** Show up to scheduled wars or cancel with `/war cancel`.\n"
+                  "**5.** Staff decisions on disputes are final.\n\n"
+                  "*Staff can edit these rules any time.*")
+        await created["📜・rules"].send(embed=e)
+    if "🤖・cmds" in created:
+        e = embed("🤖 Bot Commands",
+                  "**Teams:** `/team create` `/team info` `/team list` `/team sign` `/team release` "
+                  "`/team leave` `/team promote` `/team demote` `/team transfer` `/team disband`\n"
+                  "**Wars:** `/war challenge` `/war report` `/war cancel` `/war list`\n"
+                  "**Stats:** `/standings` `/leaderboard` `/stats`\n"
+                  "**Free agency:** `/fa join` `/fa leave` `/fa list` `/trade`")
+        await created["🤖・cmds"].send(embed=e)
+
+    e = embed("✅ Quick Setup Complete",
+              f"Made **{made_channels}** channels and **{made_roles}** roles. Anything that already existed was kept.\n\n"
+              f"• Bot logs are linked to 📝・transactions, ⚔️・team-wars and 🏆・team-war-scores\n"
+              f"• Staff role: {staff.mention}\n"
+              f"• Team Owner / Head Coach / Captain / Player / Free Agent roles are given out automatically\n\n"
+              f"**Last step:** in Server Settings → Roles, drag my role **above** all of these so I can hand them out. "
+              f"Old channels weren't touched, so delete any you don't need.", COLOR_GOOD)
+    await interaction.followup.send(embed=e)
+
+
 bot.tree.add_command(setup)
 
 # ------------------------------- /crew -----------------------------------
@@ -294,6 +492,7 @@ async def crew_create(interaction: discord.Interaction, name: app_commands.Range
     run("INSERT INTO members VALUES (?,?,?, 'captain')", g.id, interaction.user.id, crew_id)
     run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
     await give_role(g, interaction.user.id, role_id, True)
+    await sync_ranks(g, interaction.user.id)
     c = crew_by_id(crew_id)
     e = embed("🏀 Team Created", f"**{crew_label(c)}**\nTeam Owner: {interaction.user.mention}", COLOR_GOOD)
     await interaction.response.send_message(embed=e)
@@ -375,6 +574,7 @@ async def crew_release(interaction: discord.Interaction, player: discord.Member)
         return await interaction.response.send_message("Only the Team Owner can release a Head Coach or Captain.", ephemeral=True)
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", g.id, player.id)
     await give_role(g, player.id, c["role_id"], False)
+    await sync_ranks(g, player.id)
     e = embed("❌ Released", f"{player.mention} was released from **{crew_label(c)}**.", COLOR_BAD)
     await interaction.response.send_message(embed=e)
     await log(g, "transactions_ch", e)
@@ -391,6 +591,7 @@ async def crew_leave(interaction: discord.Interaction):
     c = crew_by_id(m["crew_id"])
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
     await give_role(g, interaction.user.id, c["role_id"], False)
+    await sync_ranks(g, interaction.user.id)
     e = embed("🚪 Left Team", f"{interaction.user.mention} left **{crew_label(c)}**.", COLOR_BAD)
     await interaction.response.send_message(embed=e)
     await log(g, "transactions_ch", e)
@@ -419,6 +620,7 @@ async def _set_rank(interaction, player, rank, title, verb):
     if not them or them["crew_id"] != me["crew_id"] or them["rank"] == "captain":
         return await interaction.response.send_message("That player isn't a regular member of your team.", ephemeral=True)
     run("UPDATE members SET rank=? WHERE guild_id=? AND user_id=?", rank, g.id, player.id)
+    await sync_ranks(g, player.id)
     c = crew_by_id(me["crew_id"])
     e = embed(title, f"{player.mention} {verb} **{crew_label(c)}**.")
     await interaction.response.send_message(embed=e)
@@ -436,6 +638,8 @@ async def crew_transfer(interaction: discord.Interaction, player: discord.Member
         return await interaction.response.send_message("That player isn't on your team.", ephemeral=True)
     run("UPDATE members SET rank='co' WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
     run("UPDATE members SET rank='captain' WHERE guild_id=? AND user_id=?", g.id, player.id)
+    await sync_ranks(g, interaction.user.id)
+    await sync_ranks(g, player.id)
     c = crew_by_id(me["crew_id"])
     e = embed("👑 New Team Owner", f"{player.mention} is the new Team Owner of **{crew_label(c)}**.")
     await interaction.response.send_message(embed=e)
@@ -455,9 +659,12 @@ async def crew_disband(interaction: discord.Interaction):
 
 
 async def delete_crew(guild: discord.Guild, c):
-    for p in roster(c["id"]):
+    players = roster(c["id"])
+    for p in players:
         await give_role(guild, p["user_id"], c["role_id"], False)
     run("DELETE FROM members WHERE crew_id=?", c["id"])
+    for p in players:
+        await sync_ranks(guild, p["user_id"])
     run("UPDATE wars SET status='cancelled' WHERE (crew_a=? OR crew_b=?) AND status IN ('pending','accepted','reported','disputed')",
         c["id"], c["id"])
     run("UPDATE offers SET status='void' WHERE crew_id=? AND status='pending'", c["id"])
@@ -628,6 +835,7 @@ async def fa_join(interaction: discord.Interaction, note: Optional[app_commands.
     if membership(g.id, interaction.user.id):
         return await interaction.response.send_message("You're on a team already.", ephemeral=True)
     run("INSERT OR REPLACE INTO free_agents VALUES (?,?,?,?)", g.id, interaction.user.id, note or "", int(time.time()))
+    await sync_ranks(g, interaction.user.id)
     e = embed("🆓 New Free Agent", f"{interaction.user.mention}\n{note or ''}")
     await interaction.response.send_message(embed=e)
     await log(g, "transactions_ch", e)
@@ -636,6 +844,7 @@ async def fa_join(interaction: discord.Interaction, note: Optional[app_commands.
 @fa.command(name="leave", description="Remove yourself from the free agent list")
 async def fa_leave(interaction: discord.Interaction):
     run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", interaction.guild_id, interaction.user.id)
+    await sync_ranks(interaction.guild, interaction.user.id)
     await interaction.response.send_message("You're off the free agent list.", ephemeral=True)
 
 
@@ -725,6 +934,7 @@ async def admin_removeplayer(interaction: discord.Interaction, player: discord.M
     c = crew_by_id(m["crew_id"])
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", interaction.guild_id, player.id)
     await give_role(interaction.guild, player.id, c["role_id"], False)
+    await sync_ranks(interaction.guild, player.id)
     e = embed("🛠️ Removed by Staff", f"{player.mention} removed from **{crew_label(c)}**.", COLOR_BAD)
     await interaction.response.send_message(embed=e)
     await log(interaction.guild, "transactions_ch", e)
@@ -788,6 +998,7 @@ async def on_offer(interaction, parts):
     run("INSERT INTO members VALUES (?,?,?, 'member')", g.id, interaction.user.id, c["id"])
     run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
     await give_role(g, interaction.user.id, c["role_id"], True)
+    await sync_ranks(g, interaction.user.id)
     e = embed("✍️ Signed", f"{interaction.user.mention} signed with **{crew_label(c)}**!", COLOR_GOOD)
     await close(interaction, e)
     await log(g, "transactions_ch", e)
@@ -895,6 +1106,8 @@ async def on_trade(interaction, parts):
     await give_role(g, t["give_user"], b["role_id"], True)
     await give_role(g, t["get_user"], b["role_id"], False)
     await give_role(g, t["get_user"], a["role_id"], True)
+    await sync_ranks(g, t["give_user"])
+    await sync_ranks(g, t["get_user"])
     e = embed("🔄 Trade Completed", f"<@{t['give_user']}> ➜ **{crew_label(b)}**\n<@{t['get_user']}> ➜ **{crew_label(a)}**", COLOR_GOOD)
     await close(interaction, e)
     await log(g, "transactions_ch", e)
