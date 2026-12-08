@@ -1206,6 +1206,42 @@ async def admin_deletecrew(interaction: discord.Interaction, name: str):
     await interaction.followup.send(f"Deleted **{crew_label(c)}**.")
 
 
+@admin.command(name="forcesign", description="Sign a free agent straight onto a team, no offer needed")
+@app_commands.describe(player="A free agent (must be on the /fa list)", team="The team to put them on")
+@app_commands.autocomplete(team=crew_autocomplete)
+async def admin_forcesign(interaction: discord.Interaction, player: discord.Member, team: str):
+    if not await staff_only(interaction):
+        return
+    g = interaction.guild
+    c = crew_by_name(g.id, team)
+    if not c:
+        return await interaction.response.send_message("Team not found.", ephemeral=True)
+    if membership(g.id, player.id):
+        return await interaction.response.send_message(f"{player.mention} is already on a team. Force sign only works on free agents.",
+                                                       ephemeral=True)
+    if not q1("SELECT 1 FROM free_agents WHERE guild_id=? AND user_id=?", g.id, player.id):
+        return await interaction.response.send_message(f"{player.mention} isn't a free agent. They need to run `/fa join` first.",
+                                                       ephemeral=True)
+    if is_suspended(g.id, player.id):
+        return await interaction.response.send_message(f"{player.mention} is suspended and can't be signed.", ephemeral=True)
+    if len(roster(c["id"])) >= cfg(g.id)["roster_limit"]:
+        return await interaction.response.send_message(f"**{crew_label(c)}** has a full roster.", ephemeral=True)
+    run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", g.id, player.id)
+    run("INSERT INTO members VALUES (?,?,?, 'member')", g.id, player.id, c["id"])
+    run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, player.id)
+    await give_role(g, player.id, c["role_id"], True)
+    await sync_ranks(g, player.id)
+    e = embed("✍️ Force Signed", f"{player.mention} was signed to **{crew_label(c)}** by staff ({interaction.user.mention}).", COLOR_GOOD)
+    await interaction.response.send_message(embed=e)
+    await log(g, "transactions_ch", e)
+    await modlog(g, e)
+    await notify_owner(g, c, e)
+    try:
+        await player.send(embed=embed(f"✍️ You were signed in {g.name}", f"Staff signed you to **{crew_label(c)}**.", COLOR_GOOD))
+    except discord.HTTPException:
+        pass
+
+
 @admin.command(name="removeplayer", description="Remove a player from their team")
 async def admin_removeplayer(interaction: discord.Interaction, player: discord.Member):
     if not await staff_only(interaction):
