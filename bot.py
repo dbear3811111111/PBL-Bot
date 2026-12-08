@@ -214,7 +214,7 @@ COMMAND_LEVEL = {
     "suspend": 3, "unsuspend": 3, "clearoffenses": 3, "admin deleteteam": 3, "admin rosterlock": 3,
     "playoffs start": 3, "playoffs cancel": 3,
     # Admin
-    "purge": 4, "forcereverify": 4, "admin giverole": 4,  # every /setup command is admin too (see GatedGroup)
+    "purge": 4, "forcereverify": 4, "admin giverole": 4, "admin inviteboard": 3,  # every /setup command is admin too (see GatedGroup)
 }
 
 
@@ -3752,6 +3752,7 @@ async def admin_overview(interaction: discord.Interaction):
 
 async def background_extra():
     await auto_void_tick()
+    await invite_board_tick()
     for c in q("SELECT * FROM activity_checks WHERE ended=0 AND ends_at <= ?", now()):
         await end_activity_check(c)
 
@@ -3874,6 +3875,7 @@ db.commit()
 
 invite_cache = {}   # guild_id -> {code: (uses, max_uses, inviter_id)}
 invite_lock = asyncio.Lock()
+invite_dirty = set()   # guilds whose live leaderboard needs a refresh
 
 
 async def snapshot_invites(guild: discord.Guild):
@@ -3891,6 +3893,8 @@ async def invite_cache_ready():
         snap = await snapshot_invites(g)
         if snap is not None:
             invite_cache[g.id] = snap
+        if sget(g.id, "invite_board_ch"):
+            invite_dirty.add(g.id)  # refresh the live board after a restart
 
 
 @bot.listen("on_invite_create")
@@ -3930,22 +3934,22 @@ async def invite_member_joined(member: discord.Member):
         run("UPDATE invite_joins SET gone=0 WHERE guild_id=? AND invitee_id=?", g.id, member.id)
     else:
         run("INSERT INTO invite_joins VALUES (?,?,?,?,?,0)", g.id, member.id, used[1], used[0], now())
+    invite_dirty.add(g.id)
 
 
 @bot.listen("on_member_remove")
 async def invite_member_left(member: discord.Member):
-    run("UPDATE invite_joins SET gone=1 WHERE guild_id=? AND invitee_id=?", member.guild.id, member.id)
+    if q1("SELECT 1 FROM invite_joins WHERE guild_id=? AND invitee_id=?", member.guild.id, member.id):
+        run("UPDATE invite_joins SET gone=1 WHERE guild_id=? AND invitee_id=?", member.guild.id, member.id)
+        invite_dirty.add(member.guild.id)
 
 
-@bot.tree.command(name="inviteleaderboard", description="Top inviters in the server")
-async def inviteleaderboard(interaction: discord.Interaction):
-    g = interaction.guild
+def invite_board_embed(guild: discord.Guild) -> discord.Embed:
     rows = q("SELECT inviter_id, COUNT(*) AS total, SUM(gone) AS gone FROM invite_joins WHERE guild_id=? "
-             "GROUP BY inviter_id ORDER BY (COUNT(*) - SUM(gone)) DESC, COUNT(*) DESC LIMIT 10", g.id)
+             "GROUP BY inviter_id ORDER BY (COUNT(*) - SUM(gone)) DESC, COUNT(*) DESC LIMIT 10", guild.id)
     if not rows:
-        return await interaction.response.send_message(
-            embed=embed("📨 Invite Leaderboard", "No invites tracked yet. Invites are counted from now on, "
-                                                 "so people who joined before tracking started aren't included."))
+        return embed("📨 Invite Leaderboard", "No invites tracked yet. Invites are counted from now on, "
+                                              "so people who joined before tracking started aren't included.")
     medals = ["🥇", "🥈", "🥉"]
     lines = []
     for i, r in enumerate(rows):
@@ -3954,7 +3958,62 @@ async def inviteleaderboard(interaction: discord.Interaction):
                      f"({r['total']} joined, {r['gone'] or 0} left)")
     e = embed("📨 Invite Leaderboard", "\n".join(lines))
     e.set_footer(text="Ranked by people who joined with your invite and are still here")
-    await interaction.response.send_message(embed=e)
+    return e
+
+
+@bot.tree.command(name="inviteleaderboard", description="Top inviters in the server")
+async def inviteleaderboard(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=invite_board_embed(interaction.guild))
+
+
+async def refresh_invite_board(guild: discord.Guild) -> bool:
+    """Edit the live leaderboard message (or post a new one if it's gone). False if no board is set up."""
+    ch_id = sget(guild.id, "invite_board_ch")
+    ch = guild.get_channel(ch_id) if ch_id else None
+    if not ch:
+        return False
+    e = invite_board_embed(guild)
+    e.set_footer(text="Updates automatically • ranked by people who joined with your invite and are still here")
+    e.timestamp = discord.utils.utcnow()
+    mid = sget(guild.id, "invite_board_msg")
+    try:
+        if mid:
+            msg = await ch.fetch_message(mid)
+            await msg.edit(embed=e)
+            return True
+    except discord.HTTPException:
+        pass
+    try:
+        msg = await ch.send(embed=e)
+        sset(guild.id, "invite_board_msg", msg.id)
+        return True
+    except discord.HTTPException:
+        return False
+
+
+async def invite_board_tick():
+    """Called every minute by the background loop: refresh boards whose numbers changed."""
+    for gid in list(invite_dirty):
+        invite_dirty.discard(gid)
+        g = bot.get_guild(gid)
+        if g:
+            await refresh_invite_board(g)
+
+
+@admin.command(name="inviteboard", description="Post a live invite leaderboard in a channel that updates by itself")
+@app_commands.describe(channel="Where the leaderboard should live")
+async def admin_inviteboard(interaction: discord.Interaction, channel: discord.TextChannel):
+    g = interaction.guild
+    perms = channel.permissions_for(g.me)
+    if not (perms.view_channel and perms.send_messages and perms.embed_links):
+        return await interaction.response.send_message(
+            f"I need **View Channel**, **Send Messages** and **Embed Links** in {channel.mention}.", ephemeral=True)
+    sset(g.id, "invite_board_ch", channel.id)
+    sset(g.id, "invite_board_msg", 0)  # new channel, so start a fresh message
+    ok = await refresh_invite_board(g)
+    await interaction.response.send_message(
+        f"Live invite leaderboard posted in {channel.mention}. It updates by itself from now on." if ok
+        else "I couldn't post there. Check my permissions in that channel.", ephemeral=True)
 
 
 @bot.tree.command(name="invites", description="See how many people someone has invited")
