@@ -95,6 +95,7 @@ db.commit()
 db.executescript(
     """
     CREATE TABLE IF NOT EXISTS settings (guild_id INTEGER, key TEXT, value INTEGER, PRIMARY KEY (guild_id, key));
+    CREATE TABLE IF NOT EXISTS role_levels (guild_id INTEGER, role_id INTEGER, level TEXT, PRIMARY KEY (guild_id, role_id));
     CREATE TABLE IF NOT EXISTS suspensions (
         id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, reason TEXT,
         mod_id INTEGER, created_at INTEGER, ends_at INTEGER, active INTEGER DEFAULT 1
@@ -190,11 +191,41 @@ def player_record(guild_id, user_id, season):
     return w, l
 
 
-def is_staff(member: discord.Member) -> bool:
-    if member.guild_permissions.administrator or member.guild_permissions.manage_guild:
+def role_level_ids(guild_id, level):
+    return {r["role_id"] for r in q("SELECT role_id FROM role_levels WHERE guild_id=? AND level=?", guild_id, level)}
+
+
+def is_admin(member: discord.Member) -> bool:
+    """Server owner, Administrator permission, or any role picked with /setup roles as Admin."""
+    if member.guild.owner_id == member.id or member.guild_permissions.administrator:
         return True
+    return any(r.id in role_level_ids(member.guild.id, "admin") for r in member.roles)
+
+
+def is_staff(member: discord.Member) -> bool:
+    """Admins, the PBL Staff role, or any role picked with /setup roles as Staff."""
+    if is_admin(member):
+        return True
+    ids = role_level_ids(member.guild.id, "staff")
     staff_role = cfg(member.guild.id)["staff_role"]
-    return bool(staff_role and any(r.id == staff_role for r in member.roles))
+    if staff_role:
+        ids.add(staff_role)
+    return any(r.id in ids for r in member.roles)
+
+
+class GatedGroup(app_commands.Group):
+    """A command group only staff (or only admins) can use. The commands stay visible
+    so people with custom staff/admin roles can find them; everyone else gets a polite no."""
+    def __init__(self, *args, level="staff", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.level = level
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        ok = is_admin(interaction.user) if self.level == "admin" else is_staff(interaction.user)
+        if not ok:
+            await interaction.response.send_message("Admins only." if self.level == "admin" else "Staff only.",
+                                                    ephemeral=True)
+        return ok
 
 
 def leader_crew(member: discord.Member):
@@ -351,8 +382,7 @@ async def crew_autocomplete(interaction: discord.Interaction, current: str):
 
 
 # ------------------------------- /setup ----------------------------------
-setup = app_commands.Group(name="setup", description="League setup (admins)",
-                           default_permissions=discord.Permissions(manage_guild=True))
+setup = GatedGroup(name="setup", description="League setup (admins only)", level="admin")
 
 
 @setup.command(name="channels", description="Set the log channels")
@@ -382,7 +412,7 @@ async def setup_limit(interaction: discord.Interaction, limit: app_commands.Rang
 
 @setup.command(name="newseason", description="Start a new season (records reset, old seasons kept)")
 async def setup_season(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.manage_guild:
+    if not is_admin(interaction.user):
         return await interaction.response.send_message("Only people with **Manage Server** can start a new season.", ephemeral=True)
     c = cfg(interaction.guild_id)
     new = c["season"] + 1
@@ -612,6 +642,52 @@ async def setup_panels(interaction: discord.Interaction, which: app_commands.Cho
     report = await post_panels(interaction.guild, only=None if which.value == "all" else {which.value}, force=True)
     await refresh_team_list(interaction.guild)
     await interaction.followup.send("\n".join(report) or "Nothing to post.", ephemeral=True)
+
+
+
+@setup.command(name="roles", description="Pick which roles count as Staff or Admin for bot commands")
+@app_commands.describe(action="Add or remove a role", role="The role", level="Staff = mod commands, Admin = everything")
+@app_commands.choices(action=[app_commands.Choice(name="➕ Add", value="add"), app_commands.Choice(name="➖ Remove", value="remove"),
+                              app_commands.Choice(name="📋 Show list", value="list")],
+                      level=[app_commands.Choice(name="🛡️ Staff", value="staff"), app_commands.Choice(name="👑 Admin", value="admin")])
+async def setup_roles(interaction: discord.Interaction, action: app_commands.Choice[str],
+                      role: Optional[discord.Role] = None, level: Optional[app_commands.Choice[str]] = None):
+    g = interaction.guild
+    if action.value != "list":
+        # only the real top (owner / Administrator) can hand out admin power, so admin roles can't promote themselves
+        if level and level.value == "admin" and not (g.owner_id == interaction.user.id
+                                                     or interaction.user.guild_permissions.administrator):
+            return await interaction.response.send_message("Only the server owner or someone with the **Administrator** "
+                                                           "permission can pick Admin roles.", ephemeral=True)
+        if not role:
+            return await interaction.response.send_message("Pick a role.", ephemeral=True)
+        if role.is_default():
+            return await interaction.response.send_message("You can't make @everyone staff.", ephemeral=True)
+        if action.value == "add":
+            if not level:
+                return await interaction.response.send_message("Pick a level: Staff or Admin.", ephemeral=True)
+            run("INSERT OR REPLACE INTO role_levels VALUES (?,?,?)", g.id, role.id, level.value)
+            msg = f"{role.mention} now counts as **{level.name}**."
+        else:
+            current = q1("SELECT level FROM role_levels WHERE guild_id=? AND role_id=?", g.id, role.id)
+            if current and current["level"] == "admin" and not (g.owner_id == interaction.user.id
+                                                                or interaction.user.guild_permissions.administrator):
+                return await interaction.response.send_message("Only the owner or an Administrator can remove an Admin role.",
+                                                               ephemeral=True)
+            run("DELETE FROM role_levels WHERE guild_id=? AND role_id=?", g.id, role.id)
+            msg = f"{role.mention} is no longer Staff or Admin for the bot."
+        await modlog(g, embed("🛡️ Bot Roles Changed", f"{msg}\nBy {interaction.user.mention}"))
+    else:
+        msg = ""
+    admins = " ".join(f"<@&{r}>" for r in role_level_ids(g.id, "admin")) or "*none, just the owner and Administrator permission*"
+    staff_ids = role_level_ids(g.id, "staff")
+    if cfg(g.id)["staff_role"]:
+        staff_ids.add(cfg(g.id)["staff_role"])
+    staff = " ".join(f"<@&{r}>" for r in staff_ids) or "*none*"
+    e = embed("🛡️ Bot Roles", (msg + "\n\n" if msg else "") +
+              f"**👑 Admin** (everything: setup, purge, new season, plus all staff commands)\n{admins}\n\n"
+              f"**🛡️ Staff** (suspend, warn, strike, tickets, team create, /admin, announcements…)\n{staff}", COLOR_GOOD)
+    await interaction.response.send_message(embed=e, ephemeral=True)
 
 
 bot.tree.add_command(setup)
@@ -1192,8 +1268,7 @@ async def trade(interaction: discord.Interaction, give: discord.Member, receive:
 
 
 # ------------------------------- /admin ----------------------------------
-admin = app_commands.Group(name="admin", description="Staff tools",
-                           default_permissions=discord.Permissions(manage_messages=True))
+admin = GatedGroup(name="admin", description="Staff tools", level="staff")
 
 
 async def staff_only(interaction) -> bool:
@@ -1372,14 +1447,13 @@ async def set_suspended_role(guild: discord.Guild, user_id: int, on: bool):
 
 
 @bot.tree.command(name="suspend", description="Suspend a player (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @app_commands.describe(player="Who to suspend", length="How long", reason="Why they're suspended")
 @app_commands.choices(length=[app_commands.Choice(name=k, value=k) for k in DURATIONS])
 @staff_check()
 async def suspend_cmd(interaction: discord.Interaction, player: discord.Member,
                       length: app_commands.Choice[str], reason: app_commands.Range[str, 3, 300]):
     g = interaction.guild
-    if player.bot or is_staff(player) and not interaction.user.guild_permissions.manage_guild:
+    if player.bot or is_staff(player) and not is_admin(interaction.user):
         return await interaction.response.send_message("You can't suspend that person.", ephemeral=True)
     secs = DURATIONS[length.value]
     ends = now() + secs if secs else None
@@ -1420,7 +1494,6 @@ async def lift_suspension(guild: discord.Guild, user_id: int, by: str, reason: s
 
 
 @bot.tree.command(name="unsuspend", description="Lift a player's suspension (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @staff_check()
 async def unsuspend_cmd(interaction: discord.Interaction, player: discord.Member,
                         reason: Optional[app_commands.Range[str, 0, 300]] = None):
@@ -1446,7 +1519,6 @@ def active_strikes(crew_id):
 
 
 @bot.tree.command(name="strike", description="Give a team a strike (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @app_commands.autocomplete(team=crew_autocomplete)
 @staff_check()
 async def strike_cmd(interaction: discord.Interaction, team: str, reason: app_commands.Range[str, 3, 300]):
@@ -1468,7 +1540,6 @@ async def strike_cmd(interaction: discord.Interaction, team: str, reason: app_co
 
 
 @bot.tree.command(name="unstrike", description="Remove a strike by its ID (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @staff_check()
 async def unstrike_cmd(interaction: discord.Interaction, strike_id: int):
     r = q1("SELECT * FROM strikes WHERE id=? AND guild_id=? AND active=1", strike_id, interaction.guild_id)
@@ -1500,7 +1571,6 @@ async def strikes_cmd(interaction: discord.Interaction, team: str):
 # ----------------------------- Wall of shame ------------------------------
 
 @bot.tree.command(name="shame", description="Put someone on the wall of shame (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @staff_check()
 async def shame_cmd(interaction: discord.Interaction, player: discord.Member, reason: app_commands.Range[str, 3, 300]):
     e = embed("🤡 Wall of Shame", f"{player.mention}\n\n{reason}", discord.Color.from_rgb(255, 93, 162))
@@ -1532,7 +1602,6 @@ class AnnounceModal(discord.ui.Modal, title="New Announcement"):
 
 
 @bot.tree.command(name="announce", description="Post an announcement (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @app_commands.choices(
     channel=[app_commands.Choice(name="📢 announcements", value="announcements"),
              app_commands.Choice(name="🔄 updates", value="updates"),
@@ -1549,7 +1618,6 @@ async def announce_cmd(interaction: discord.Interaction, channel: app_commands.C
 # --------------------------------- Polls ----------------------------------
 
 @bot.tree.command(name="poll", description="Start a poll in the polls channel (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @app_commands.describe(question="What are you asking?", options="2 to 5 choices separated by | like: Yes | No | Maybe")
 @staff_check()
 async def poll_cmd(interaction: discord.Interaction, question: app_commands.Range[str, 3, 250], options: str):
@@ -1579,7 +1647,6 @@ def giveaway_embed(gw, entries: int, ended=False, winners_text=""):
 
 
 @bot.tree.command(name="giveaway", description="Start a giveaway (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @app_commands.choices(length=[app_commands.Choice(name=k, value=k) for k in GIVEAWAY_LENGTHS])
 @staff_check()
 async def giveaway_cmd(interaction: discord.Interaction, prize: app_commands.Range[str, 2, 200],
@@ -1636,7 +1703,6 @@ async def end_giveaway(gw):
 # ---------------------------- Power rankings ------------------------------
 
 @bot.tree.command(name="powerrankings", description="Re-post the live power rankings, with an optional note (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @staff_check()
 async def powerrankings_cmd(interaction: discord.Interaction, note: Optional[app_commands.Range[str, 0, 500]] = None):
     """Re-posts the live power rankings message (with an optional staff note on top)."""
@@ -2657,7 +2723,6 @@ async def auto_suspend(guild: discord.Guild, member: discord.Member, seconds: in
 
 
 @bot.tree.command(name="warn", description="Warn a player (staff only). 3 warnings = automatic 3 day suspension")
-@app_commands.default_permissions(manage_messages=True)
 @staff_check()
 async def warn_cmd(interaction: discord.Interaction, player: discord.Member, reason: app_commands.Range[str, 3, 300]):
     g = interaction.guild
@@ -2695,7 +2760,6 @@ async def warnings_cmd(interaction: discord.Interaction, player: Optional[discor
 
 
 @bot.tree.command(name="unwarn", description="Remove a warning by its ID (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @staff_check()
 async def unwarn_cmd(interaction: discord.Interaction, warning_id: int):
     r = q1("SELECT * FROM warnings WHERE id=? AND guild_id=? AND active=1", warning_id, interaction.guild_id)
@@ -2806,7 +2870,6 @@ async def levels_cmd(interaction: discord.Interaction):
 # ==========================================================================
 
 @bot.tree.command(name="activitycheck", description="Start an activity check for everyone on a team (staff only)")
-@app_commands.default_permissions(manage_messages=True)
 @app_commands.choices(length=[app_commands.Choice(name=f"{h} hours", value=h) for h in (12, 24, 48, 72)])
 @staff_check()
 async def activitycheck_cmd(interaction: discord.Interaction, length: app_commands.Choice[int]):
@@ -2980,9 +3043,8 @@ async def background_extra():
 # ==========================================================================
 
 @bot.tree.command(name="purge", description="Delete every message in this channel (admins only)")
-@app_commands.default_permissions(administrator=True)
 async def purge_cmd(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.administrator:
+    if not is_admin(interaction.user):
         return await interaction.response.send_message("Only admins can use this.", ephemeral=True)
     if not interaction.channel.permissions_for(interaction.guild.me).manage_messages:
         return await interaction.response.send_message("I need **Manage Messages** in this channel to do that.", ephemeral=True)
@@ -2994,7 +3056,7 @@ async def purge_cmd(interaction: discord.Interaction):
 
 
 async def on_purge(interaction: discord.Interaction, parts):
-    if not interaction.user.guild_permissions.administrator:
+    if not is_admin(interaction.user):
         return await deny(interaction, "Only admins can use this.")
     ch = interaction.guild.get_channel(int(parts[3]))
     if not ch:
