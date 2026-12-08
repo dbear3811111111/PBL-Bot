@@ -214,7 +214,7 @@ COMMAND_LEVEL = {
     "suspend": 3, "unsuspend": 3, "clearoffenses": 3, "admin deleteteam": 3, "admin rosterlock": 3,
     "playoffs start": 3, "playoffs cancel": 3,
     # Admin
-    "purge": 4,  # every /setup command is admin too (see GatedGroup)
+    "purge": 4, "forcereverify": 4,  # every /setup command is admin too (see GatedGroup)
 }
 
 
@@ -3664,6 +3664,69 @@ async def on_purge(interaction: discord.Interaction, parts):
                                                               f"in {ch.mention}.", COLOR_BAD))
 
 
+# ==========================================================================
+#  FORCE REVERIFY (admins only)
+# ==========================================================================
+
+@bot.tree.command(name="forcereverify", description="Make everyone verify again (they keep their other roles)")
+@app_commands.describe(include_staff="Also make staff reverify (default: no, so staff don't get locked out)")
+async def forcereverify_cmd(interaction: discord.Interaction, include_staff: bool = False):
+    if not is_admin(interaction.user):
+        return await interaction.response.send_message("Admins only.", ephemeral=True)
+    if not cfg(interaction.guild_id)["verified_role"]:
+        return await interaction.response.send_message("Verification isn't set up. Run `/setup verification` first.",
+                                                       ephemeral=True)
+    verified = interaction.guild.get_role(cfg(interaction.guild_id)["verified_role"])
+    count = sum(1 for m in interaction.guild.members if not m.bot and verified in m.roles
+                and (include_staff or not is_staff(m)))
+    await interaction.response.send_message(
+        embed=embed("⚠️ Make everyone reverify?",
+                    f"This takes **✅ Verified** from **{count}** people and gives them **❓ Unverified**. They'll only see "
+                    f"the welcome area until they verify again with Roblox and pick their positions.\n\n"
+                    f"Everyone keeps their team, rank, position and other roles."
+                    + ("" if include_staff else "\n\nStaff are skipped."), COLOR_BAD),
+        view=buttons(("🔁 Yes, make everyone reverify", f"cw:reverify:yes:{int(include_staff)}", discord.ButtonStyle.danger)),
+        ephemeral=True)
+
+
+async def on_reverify(interaction: discord.Interaction, parts):
+    if not is_admin(interaction.user):
+        return await deny(interaction, "Admins only.")
+    g = interaction.guild
+    include_staff = parts[3] == "1"
+    verified = g.get_role(cfg(g.id)["verified_role"] or 0)
+    if not verified:
+        return await deny(interaction, "I can't find the ✅ Verified role.")
+    await interaction.response.edit_message(embed=embed("🔁 Working on it…", "This can take a minute in big servers.",
+                                                        COLOR_BAD), view=None)
+    try:
+        unv = await unverified_role(g, create=True)
+    except discord.HTTPException:
+        unv = None
+    done = failed = 0
+    for m in g.members:
+        if m.bot or verified not in m.roles or (is_staff(m) and not include_staff) or m.id == interaction.user.id:
+            continue
+        try:
+            await m.remove_roles(verified, reason=f"Force reverify by {interaction.user}")
+            if unv and unv not in m.roles:
+                await m.add_roles(unv, reason="Force reverify")
+            done += 1
+        except discord.HTTPException:
+            failed += 1
+    vch = chan(g, "verification")
+    e = embed("🔁 Everyone Must Reverify",
+              f"All members need to verify again" + (f" in {vch.mention}" if vch else "")
+              + ": click **✅ Verify**, type your Roblox username and pick your positions.\n\nYou keep your team and roles.")
+    await post(g, "announcements", e, content="@everyone", allowed_mentions=discord.AllowedMentions(everyone=True))
+    await modlog(g, embed("🔁 Force Reverify", f"{interaction.user.mention} made **{done}** people reverify."
+                                              + (f" Couldn't change {failed}." if failed else ""), COLOR_BAD))
+    await interaction.followup.send(f"🔁 Done. **{done}** people have to reverify."
+                                    + (f"\n⚠️ Couldn't change **{failed}**. Move my role above theirs." if failed else "")
+                                    + "\n\nThey'll only be locked out of channels if the verification lock is on "
+                                      "(`/setup verification`).", ephemeral=True)
+
+
 # ------------------------------ Background --------------------------------
 
 @tasks.loop(seconds=60)
@@ -3702,7 +3765,7 @@ async def on_interaction(interaction: discord.Interaction):
                    "played": on_played, "disband": on_disband, "gw": on_giveaway,
                    "ticket": on_ticket, "panel": on_panel, "verify": on_verify,
                    "act": on_activity, "purge": on_purge,
-                   "pos": on_position}[parts[1]]
+                   "pos": on_position, "reverify": on_reverify}[parts[1]]
         await handler(interaction, parts)
     except Exception as ex:  # keep the bot alive and tell the user
         print("Interaction error:", ex)
