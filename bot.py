@@ -83,6 +83,10 @@ for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role"
         db.execute(f"ALTER TABLE config ADD COLUMN {col} INTEGER")
     except sqlite3.OperationalError:
         pass  # already there
+try:
+    db.execute("ALTER TABLE crews ADD COLUMN division TEXT")
+except sqlite3.OperationalError:
+    pass
 db.commit()
 db.executescript(
     """
@@ -315,7 +319,7 @@ def buttons(*items) -> discord.ui.View:
 def player_picker(war_id: int, crew_id: int, size: int) -> discord.ui.View:
     v = discord.ui.View(timeout=None)
     v.add_item(discord.ui.UserSelect(custom_id=f"cw:played:{war_id}:{crew_id}",
-                                     placeholder=f"Pick the {size} players who played",
+                                     placeholder="Pick everyone who played",
                                      min_values=1, max_values=size))
     return v
 
@@ -703,6 +707,7 @@ async def crew_info(interaction: discord.Interaction, name: Optional[str] = None
     lines = [f"{RANK_ICON.get(p['rank'], '•')} <@{p['user_id']}>" + (f" — {RANK_NAME[p['rank']]}" if p['rank'] != 'member' else "")
              for p in players]
     e = embed(crew_label(c))
+    e.add_field(name="Division", value=c["division"] or NO_DIVISION, inline=False)
     e.add_field(name=f"Season {season} Record", value=f"**{w}-{l}**  (PF {pf} / PA {pa})", inline=False)
     e.add_field(name=f"Roster ({len(players)}/{cfg(g.id)['roster_limit']})",
                 value="\n".join(lines) or "Empty", inline=False)
@@ -923,17 +928,20 @@ async def war_report(interaction: discord.Interaction, war_id: int,
     if your_score == their_score:
         return await interaction.response.send_message("Basketball games can't end in a tie.", ephemeral=True)
     sa, sb = (your_score, their_score) if mine["id"] == w["crew_a"] else (their_score, your_score)
-    run("UPDATE wars SET status='reported', score_a=?, score_b=?, reported_by=? WHERE id=?", sa, sb, mine["id"], war_id)
-    other_id = w["crew_b"] if mine["id"] == w["crew_a"] else w["crew_a"]
-    leaders = " ".join(f"<@{p['user_id']}>" for p in roster(other_id) if p["rank"] in LEADER_RANKS)
-    e = embed("📋 Score Reported", f"**{war_title(w)}**\nScore: **{sa} - {sb}**\nReported by {interaction.user.mention}\n\n"
-                                   f"Other team's leaders: confirm or dispute.")
+    run("UPDATE wars SET status='confirmed', score_a=?, score_b=?, reported_by=? WHERE id=?", sa, sb, mine["id"], war_id)
+    a, b = crew_by_id(w["crew_a"]), crew_by_id(w["crew_b"])
+    winner = a if sa > sb else b
+    e = embed("🏆 Final Result", f"**{war_title(w)}**\n**{sa} - {sb}**\n\nWinner: **{crew_label(winner)}**\n"
+                                f"Reported by {interaction.user.mention}\n\n"
+                                f"*Score wrong? The other team's leaders can press Dispute and staff will check it.*", COLOR_GOOD)
     await interaction.response.send_message(
-        content=leaders, embed=e,
-        view=buttons(("Confirm", f"cw:war:confirm:{war_id}", discord.ButtonStyle.success),
-                     ("Dispute", f"cw:war:dispute:{war_id}", discord.ButtonStyle.danger)))
-    await interaction.followup.send("Pick who played for your team (counts toward player stats):",
-                                    view=player_picker(war_id, mine["id"], FORMAT_SIZE[w["format"]]), ephemeral=True)
+        embed=e, view=buttons(("⚠️ Dispute", f"cw:war:dispute:{war_id}", discord.ButtonStyle.danger)))
+    await log(g, "results_ch", embed("🏆 Final Result", f"**{war_title(w)}**\n**{sa} - {sb}**\n\n"
+                                                       f"Winner: **{crew_label(winner)}**", COLOR_GOOD))
+    size = FORMAT_SIZE[w["format"]]
+    await interaction.followup.send(f"Pick **everyone who played**, from both teams (up to {size * 2}). "
+                                    "This is what counts toward player stats:",
+                                    view=player_picker(war_id, 0, size * 2), ephemeral=True)
 
 
 @war.command(name="cancel", description="Cancel a war that hasn't been played")
@@ -967,19 +975,101 @@ bot.tree.add_command(war)
 # ------------------------- standings / stats -----------------------------
 
 
-@bot.tree.command(name="standings", description="Team standings for this season")
+NO_DIVISION = "No Division"
+
+
+def ranked_by_division(guild_id):
+    """{division name: [(team row, wins, losses, point diff), ...]} sorted best record first.
+    Ties: fewer losses, then point difference, then name."""
+    season = cfg(guild_id)["season"]
+    groups = {}
+    for c in q("SELECT * FROM crews WHERE guild_id=?", guild_id):
+        w, l, pf, pa = crew_record(c["id"], season)
+        groups.setdefault(c["division"] or NO_DIVISION, []).append((c, w, l, pf - pa))
+    for rows in groups.values():
+        rows.sort(key=lambda r: (-r[1], r[2], -r[3], r[0]["name"].lower()))
+    # named divisions alphabetically, teams without one at the end
+    return dict(sorted(groups.items(), key=lambda kv: (kv[0] == NO_DIVISION, kv[0].lower())))
+
+
+def division_embed(guild_id, title, note=None, strikes=False):
+    e = embed(title, note or "")
+    for div, rows in ranked_by_division(guild_id).items():
+        lines = []
+        for i, (c, w, l, diff) in enumerate(rows, 1):
+            medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`{i}.`")
+            st = len(active_strikes(c["id"])) if strikes else 0
+            lines.append(f"{medal} **{crew_label(c)}** — **{w}-{l}** ({diff:+})" + (f" ⚠️{st}" if st else ""))
+        text = "\n".join(lines)
+        # an embed field holds 1024 characters, so long divisions spill into extra fields
+        part = 1
+        while text:
+            chunk = text[:1024]
+            if len(text) > 1024:
+                chunk = chunk[:chunk.rfind("\n")]
+            e.add_field(name=f"🏀 {div}" + (f" (cont.)" if part > 1 else "") + f" — {len(rows)} teams" * (part == 1),
+                        value=chunk, inline=False)
+            text = text[len(chunk):].lstrip("\n")
+            part += 1
+        if len(e.fields) >= 24:
+            break
+    if not e.fields:
+        e.description = (e.description or "") + "No teams yet."
+    e.timestamp = discord.utils.utcnow()
+    return e
+
+
+@bot.tree.command(name="standings", description="Team standings for this season, by division")
 async def standings(interaction: discord.Interaction):
     season = cfg(interaction.guild_id)["season"]
-    table = []
-    for c in q("SELECT * FROM crews WHERE guild_id=?", interaction.guild_id):
-        w, l, pf, pa = crew_record(c["id"], season)
-        table.append((w, -l, pf - pa, c, l, pf, pa))
-    table.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
-    lines = []
-    for i, (w, _, diff, c, l, pf, pa) in enumerate(table[:25], 1):
-        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`{i}.`")
-        lines.append(f"{medal} **{crew_label(c)}** — {w}-{l}  (diff {diff:+})")
-    await interaction.response.send_message(embed=embed(f"🏆 Season {season} Standings", "\n".join(lines) or "No teams yet."))
+    await interaction.response.send_message(embed=division_embed(interaction.guild_id, f"🏆 Season {season} Standings"))
+
+
+division = app_commands.Group(name="division", description="Divisions")
+
+
+async def division_autocomplete(interaction: discord.Interaction, current: str):
+    rows = q("SELECT DISTINCT division FROM crews WHERE guild_id=? AND division IS NOT NULL AND division LIKE ? "
+             "ORDER BY division LIMIT 25", interaction.guild_id, f"%{current}%")
+    opts = [app_commands.Choice(name=r["division"], value=r["division"]) for r in rows]
+    if current and all(o.value.lower() != current.lower() for o in opts):
+        opts.insert(0, app_commands.Choice(name=f"New division: {current}", value=current))
+    return opts[:25]
+
+
+@division.command(name="set", description="Put a team in a division (staff only)")
+@app_commands.describe(team="The team", division="Division name, like East, West or Division 1")
+@app_commands.autocomplete(team=crew_autocomplete, division=division_autocomplete)
+async def division_set(interaction: discord.Interaction, team: str, division: app_commands.Range[str, 1, 40]):
+    if not is_staff(interaction.user):
+        return await interaction.response.send_message("Staff only.", ephemeral=True)
+    c = crew_by_name(interaction.guild_id, team)
+    if not c:
+        return await interaction.response.send_message("Team not found.", ephemeral=True)
+    run("UPDATE crews SET division=? WHERE id=?", division.strip(), c["id"])
+    e = embed("🏀 Division Set", f"**{crew_label(c)}** is now in **{division.strip()}**.", COLOR_GOOD)
+    await interaction.response.send_message(embed=e)
+    await log(interaction.guild, "transactions_ch", e)
+
+
+@division.command(name="remove", description="Take a team out of its division (staff only)")
+@app_commands.autocomplete(team=crew_autocomplete)
+async def division_remove(interaction: discord.Interaction, team: str):
+    if not is_staff(interaction.user):
+        return await interaction.response.send_message("Staff only.", ephemeral=True)
+    c = crew_by_name(interaction.guild_id, team)
+    if not c:
+        return await interaction.response.send_message("Team not found.", ephemeral=True)
+    run("UPDATE crews SET division=NULL WHERE id=?", c["id"])
+    await interaction.response.send_message(embed=embed("🏀 Division Removed", f"**{crew_label(c)}** has no division now."))
+
+
+@division.command(name="list", description="See every division and its teams")
+async def division_list(interaction: discord.Interaction):
+    await interaction.response.send_message(embed=division_embed(interaction.guild_id, "🏀 Divisions"))
+
+
+bot.tree.add_command(division)
 
 
 @bot.tree.command(name="leaderboard", description="Top players by war wins this season")
@@ -1443,19 +1533,8 @@ async def end_giveaway(gw):
 async def powerrankings_cmd(interaction: discord.Interaction, note: Optional[app_commands.Range[str, 0, 500]] = None):
     g = interaction.guild
     season = cfg(g.id)["season"]
-    rows = []
-    for c in q("SELECT * FROM crews WHERE guild_id=?", g.id):
-        w, l, pf, pa = crew_record(c["id"], season)
-        strikes = len(active_strikes(c["id"]))
-        # wins count most, point difference breaks ties, strikes cost you
-        rows.append((w * 3 - l - strikes * 2 + (pf - pa) / 100, c, w, l, pf - pa, strikes))
-    rows.sort(key=lambda r: r[0], reverse=True)
-    lines = []
-    for i, (_, c, w, l, diff, st) in enumerate(rows[:20], 1):
-        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"**{i}.**")
-        lines.append(f"{medal} **{crew_label(c)}** — {w}-{l} ({diff:+})" + (f" ⚠️{st}" if st else ""))
-    e = embed(f"📈 Season {season} Power Rankings", ((note + "\n\n") if note else "") + ("\n".join(lines) or "No teams yet."))
-    e.timestamp = discord.utils.utcnow()
+    e = division_embed(g.id, f"📈 Season {season} Power Rankings", note, strikes=True)
+    e.set_footer(text="Ranked by record in each division • ⚠️ = strikes")
     msg = await post(g, "power_rankings", e)
     await interaction.response.send_message("Power rankings posted!" if msg else "I can't find the power-rankings channel.",
                                             ephemeral=True)
@@ -2086,21 +2165,29 @@ async def on_war(interaction, parts):
         await close(interaction, e)
         return await log(g, "wars_ch", e)
 
-    if action in ("confirm", "dispute"):
-        if w["status"] != "reported":
-            return await deny(interaction, "This score isn't waiting for confirmation.")
+    if action == "dispute":
+        if w["status"] not in ("confirmed", "reported"):
+            return await deny(interaction, "This result can't be disputed anymore.")
         other = w["crew_b"] if w["reported_by"] == w["crew_a"] else w["crew_a"]
         if not mine or mine["id"] != other:
-            return await deny(interaction, "Only the other team's leaders can confirm or dispute.")
-        if action == "dispute":
-            run("UPDATE wars SET status='disputed' WHERE id=?", w["id"])
-            staff = cfg(g.id)["staff_role"]
-            e = embed("⚠️ Score Disputed", f"{war_title(w)}\nReported: {w['score_a']}-{w['score_b']}\n"
-                                          f"Staff will review. Use `/admin setresult` to settle it.", COLOR_BAD)
-            await close(interaction, e)
-            if staff:
-                await interaction.followup.send(f"<@&{staff}> a war needs review.")
-            return
+            return await deny(interaction, "Only the other team's leaders can dispute.")
+        run("UPDATE wars SET status='disputed' WHERE id=?", w["id"])
+        staff = cfg(g.id)["staff_role"]
+        e = embed("⚠️ Score Disputed", f"{war_title(w)}\nReported: {w['score_a']}-{w['score_b']}\n"
+                                      f"Disputed by {interaction.user.mention}\n\n"
+                                      f"It won't count until staff settle it with `/admin setresult`.", COLOR_BAD)
+        await close(interaction, e)
+        await modlog(g, e)
+        if staff:
+            await interaction.followup.send(f"<@&{staff}> a war needs review.")
+        return
+
+    if action == "confirm":  # old buttons from before the update
+        if w["status"] != "reported":
+            return await deny(interaction, "This score is already final.")
+        other = w["crew_b"] if w["reported_by"] == w["crew_a"] else w["crew_a"]
+        if not mine or mine["id"] != other:
+            return await deny(interaction, "Only the other team's leaders can confirm.")
         run("UPDATE wars SET status='confirmed' WHERE id=?", w["id"])
         a, b = crew_by_id(w["crew_a"]), crew_by_id(w["crew_b"])
         winner = a if w["score_a"] > w["score_b"] else b
@@ -2108,26 +2195,43 @@ async def on_war(interaction, parts):
                                     f"Winner: **{crew_label(winner)}**", COLOR_GOOD)
         await close(interaction, e)
         await log(g, "results_ch", e)
-        await interaction.followup.send("Pick who played for your team (counts toward player stats):",
-                                        view=player_picker(w["id"], mine["id"], FORMAT_SIZE[w["format"]]), ephemeral=True)
 
 
 async def on_played(interaction, parts):
     _, _, wid, crew_id = parts
     wid, crew_id = int(wid), int(crew_id)
+    w = q1("SELECT * FROM wars WHERE id=?", wid)
     mine = leader_crew(interaction.user)
-    if not mine or mine["id"] != crew_id:
-        return await deny(interaction, "Only your team's leaders can set this.")
+    if not w or not mine or mine["id"] not in (w["crew_a"], w["crew_b"]):
+        return await deny(interaction, "Only leaders of the two teams can set this.")
+    teams = (w["crew_a"], w["crew_b"]) if crew_id == 0 else (crew_id,)
     picked = [int(v) for v in interaction.data.get("values", [])]
-    on_crew = {p["user_id"] for p in roster(crew_id)}
-    bad = [u for u in picked if u not in on_crew or is_suspended(interaction.guild_id, u)]
-    if bad:
-        return await deny(interaction, "Only pick players on your team who aren't suspended: " + " ".join(f"<@{u}>" for u in bad))
-    run("DELETE FROM war_players WHERE war_id=? AND crew_id=?", wid, crew_id)
+    saved, not_on_team, suspended = [], [], []
     for uid in picked:
-        run("INSERT OR REPLACE INTO war_players VALUES (?,?,?)", wid, crew_id, uid)
-    await interaction.response.edit_message(
-        content="✅ Players saved: " + " ".join(f"<@{u}>" for u in picked), view=None)
+        m = membership(interaction.guild_id, uid)
+        if not m or m["crew_id"] not in teams:
+            not_on_team.append(uid)
+        elif is_suspended(interaction.guild_id, uid):
+            suspended.append(uid)
+        else:
+            saved.append((uid, m["crew_id"]))
+    if not saved:
+        msg = []
+        if not_on_team:
+            msg.append("Not on either team in this war: " + " ".join(f"<@{u}>" for u in not_on_team))
+        if suspended:
+            msg.append("Suspended right now: " + " ".join(f"<@{u}>" for u in suspended))
+        return await deny(interaction, "\n".join(msg) or "Pick at least one player.")
+    for t in teams:
+        run("DELETE FROM war_players WHERE war_id=? AND crew_id=?", wid, t)
+    for uid, cid in saved:
+        run("INSERT OR REPLACE INTO war_players VALUES (?,?,?)", wid, cid, uid)
+    lines = ["✅ Stats saved for: " + " ".join(f"<@{u}>" for u, _ in saved)]
+    if not_on_team:
+        lines.append("Skipped (not on either team): " + " ".join(f"<@{u}>" for u in not_on_team))
+    if suspended:
+        lines.append("Skipped (suspended): " + " ".join(f"<@{u}>" for u in suspended))
+    await interaction.response.edit_message(content="\n".join(lines), view=None)
 
 
 async def on_trade(interaction, parts):
