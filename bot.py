@@ -101,6 +101,7 @@ db.executescript(
     """
     CREATE TABLE IF NOT EXISTS settings (guild_id INTEGER, key TEXT, value INTEGER, PRIMARY KEY (guild_id, key));
     CREATE TABLE IF NOT EXISTS role_levels (guild_id INTEGER, role_id INTEGER, level TEXT, PRIMARY KEY (guild_id, role_id));
+    CREATE TABLE IF NOT EXISTS positions (guild_id INTEGER, user_id INTEGER, pos TEXT, PRIMARY KEY (guild_id, user_id));
     CREATE TABLE IF NOT EXISTS suspensions (
         id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, reason TEXT,
         mod_id INTEGER, created_at INTEGER, ends_at INTEGER, active INTEGER DEFAULT 1
@@ -953,7 +954,9 @@ async def crew_info(interaction: discord.Interaction, name: Optional[str] = None
     season = cfg(g.id)["season"]
     w, l, pf, pa = crew_record(c["id"], season)
     players = roster(c["id"])
-    lines = [f"{RANK_ICON.get(p['rank'], '•')} <@{p['user_id']}>" + (f" — {RANK_NAME[p['rank']]}" if p['rank'] != 'member' else "")
+    lines = [f"{RANK_ICON.get(p['rank'], '•')} <@{p['user_id']}>"
+             + (f" `{player_position(g.id, p['user_id'])}`" if player_position(g.id, p['user_id']) else "")
+             + (f" — {RANK_NAME[p['rank']]}" if p['rank'] != 'member' else "")
              for p in players]
     e = embed(crew_label(c))
     e.add_field(name="Division", value=c["division"] or NO_DIVISION, inline=False)
@@ -2236,22 +2239,101 @@ class VerifyModal(discord.ui.Modal, title="✅ Verify with Roblox"):
                                                    "If it's yours, open a ticket.", ephemeral=True)
         run("INSERT OR REPLACE INTO roblox_links VALUES (?,?,?,?,?,?)",
             g.id, member.id, acct["id"], acct["name"], acct.get("displayName") or acct["name"], now())
+        await interaction.followup.send(
+            embed=embed("🏀 Last step: pick your position",
+                        f"Roblox account found: **{acct['name']}** ✅\n\nNow pick the position you play. "
+                        f"You'll get into the server right after.", COLOR_GOOD),
+            view=position_picker("verify"), ephemeral=True)
+
+
+POSITIONS = {
+    "PG": ("Point Guard", discord.Color.from_rgb(77, 163, 255)),
+    "SG": ("Shooting Guard", discord.Color.from_rgb(61, 220, 132)),
+    "SF": ("Small Forward", discord.Color.from_rgb(255, 212, 59)),
+    "PF": ("Power Forward", discord.Color.from_rgb(255, 122, 26)),
+    "C":  ("Center", discord.Color.from_rgb(230, 57, 70)),
+}
+
+
+def position_role_name(code):
+    return f"{code} • {POSITIONS[code][0]}"
+
+
+def player_position(guild_id, user_id):
+    r = q1("SELECT pos FROM positions WHERE guild_id=? AND user_id=?", guild_id, user_id)
+    return r["pos"] if r else None
+
+
+def position_picker(mode: str) -> discord.ui.View:
+    v = discord.ui.View(timeout=None)
+    v.add_item(discord.ui.Select(
+        custom_id=f"cw:pos:{mode}", placeholder="Pick your position", min_values=1, max_values=1,
+        options=[discord.SelectOption(label=f"{code} — {name}", value=code) for code, (name, _) in POSITIONS.items()]))
+    return v
+
+
+async def set_position(guild: discord.Guild, member: discord.Member, code: str):
+    """Saves the position and gives the matching role, removing any other position role."""
+    run("INSERT OR REPLACE INTO positions VALUES (?,?,?)", guild.id, member.id, code)
+    for c, (name, color) in POSITIONS.items():
+        role = discord.utils.get(guild.roles, name=position_role_name(c))
+        if c == code and not role:
+            try:
+                role = await guild.create_role(name=position_role_name(c), color=color, reason="Position role")
+            except discord.HTTPException:
+                continue
+        if not role:
+            continue
         try:
-            await member.add_roles(role, reason=f"Verified as Roblox {acct['name']}")
-            unv = await unverified_role(g)
-            if unv and unv in member.roles:
-                await member.remove_roles(unv, reason="Verified")
+            if c == code and role not in member.roles:
+                await member.add_roles(role, reason="Picked position")
+            elif c != code and role in member.roles:
+                await member.remove_roles(role, reason="Changed position")
         except discord.HTTPException:
-            return await interaction.followup.send("I couldn't give you the role. Ask staff to move my role higher.",
-                                                   ephemeral=True)
-        try:
-            await member.edit(nick=verified_nick(member, acct["name"]), reason="Roblox verification")
-        except discord.HTTPException:
-            pass  # can't rename the server owner or people above the bot
-        e = embed("✅ Verified", f"{member.mention} verified as **{acct['name']}**\n"
-                                f"https://www.roblox.com/users/{acct['id']}/profile", COLOR_GOOD)
-        await modlog(g, e)
-        await interaction.followup.send(f"✅ You're verified as **{acct['name']}**! Welcome to PBL 🏀", ephemeral=True)
+            pass
+
+
+async def on_position(interaction: discord.Interaction, parts):
+    mode = parts[2]
+    code = (interaction.data.get("values") or [None])[0]
+    if code not in POSITIONS:
+        return await deny(interaction, "Pick a position from the list.")
+    g, member = interaction.guild, interaction.user
+    await set_position(g, member, code)
+    if mode != "verify":
+        return await interaction.response.edit_message(
+            content=f"✅ Your position is now **{code} — {POSITIONS[code][0]}**.", embed=None, view=None)
+    link = q1("SELECT * FROM roblox_links WHERE guild_id=? AND user_id=?", g.id, member.id)
+    role = g.get_role(cfg(g.id)["verified_role"] or 0)
+    if not link or not role:
+        return await deny(interaction, "Something went wrong. Click Verify again.")
+    if is_suspended(g.id, member.id) and susp_length(is_suspended(g.id, member.id)) == "Ban":
+        return await deny(interaction, "You're banned, so you can't verify. You can pay bail or appeal in the bail channel.")
+    try:
+        await member.add_roles(role, reason=f"Verified as Roblox {link['username']} ({code})")
+        unv = await unverified_role(g)
+        if unv and unv in member.roles:
+            await member.remove_roles(unv, reason="Verified")
+    except discord.HTTPException:
+        return await deny(interaction, "I couldn't give you the role. Ask staff to move my role higher.")
+    try:
+        await member.edit(nick=verified_nick(member, link["username"]), reason="Roblox verification")
+    except discord.HTTPException:
+        pass  # can't rename the server owner or people above the bot
+    await modlog(g, embed("✅ Verified", f"{member.mention} verified as **{link['username']}** • **{code}**\n"
+                                        f"https://www.roblox.com/users/{link['roblox_id']}/profile", COLOR_GOOD))
+    await interaction.response.edit_message(
+        content=None, view=None,
+        embed=embed("✅ You're in!", f"Verified as **{link['username']}** playing **{code} — {POSITIONS[code][0]}**.\n"
+                                    f"Welcome to PBL 🏀", COLOR_GOOD))
+
+
+@bot.tree.command(name="position", description="Change your basketball position")
+async def position_cmd(interaction: discord.Interaction):
+    cur = player_position(interaction.guild_id, interaction.user.id)
+    await interaction.response.send_message(
+        f"Your position: **{cur + ' — ' + POSITIONS[cur][0] if cur else 'not set'}**. Pick a new one:",
+        view=position_picker("change"), ephemeral=True)
 
 
 async def on_verify(interaction: discord.Interaction, parts):
@@ -2724,7 +2806,8 @@ def panel_specs(guild):
             embed("✅ Verify to Join PBL",
                   "To see the rest of the server, verify with your **Roblox username**.\n\n"
                   "1️⃣ Click **Verify** below\n2️⃣ Type your Roblox **username** (not display name)\n"
-                  "3️⃣ You get the ✅ Verified role and your nickname becomes **Name (@RobloxName)**\n\n"
+                  "3️⃣ Pick your position: PG, SG, SF, PF or C\n"
+                  "4️⃣ You get the ✅ Verified role and your nickname becomes **Name (@RobloxName)**\n\n"
                   "*One Roblox account per person. Alts aren't allowed.*", COLOR_GOOD),
             buttons(("✅ Verify", "cw:verify:go", discord.ButtonStyle.success))),
         "tickets": (
@@ -3463,6 +3546,8 @@ async def player_card(interaction: discord.Interaction, player: discord.Member):
                 if c else "Free Agent")
     e.add_field(name=f"Season {season}", value=f"**{w}-{l}**\nWin %: {pct}")
     e.add_field(name="Career", value=f"**{cw_}-{cl_}**\nWin %: {cpct}")
+    pos = player_position(g, player.id)
+    e.add_field(name="Position", value=f"**{pos}** — {POSITIONS[pos][0]}" if pos else "Not set")
     e.add_field(name="Games Played", value=str(cw_ + cl_))
     e.add_field(name="Level", value=f"🏅 {level}")
     e.add_field(name="Warnings", value=f"{len(active_warnings(g, player.id))}/{WARN_LIMIT}")
@@ -3601,7 +3686,8 @@ async def on_interaction(interaction: discord.Interaction):
         handler = {"offer": on_offer, "war": on_war, "trade": on_trade,
                    "played": on_played, "disband": on_disband, "gw": on_giveaway,
                    "ticket": on_ticket, "panel": on_panel, "verify": on_verify,
-                   "act": on_activity, "purge": on_purge}[parts[1]]
+                   "act": on_activity, "purge": on_purge,
+                   "pos": on_position}[parts[1]]
         await handler(interaction, parts)
     except Exception as ex:  # keep the bot alive and tell the user
         print("Interaction error:", ex)
