@@ -12,6 +12,7 @@ import sqlite3
 import time
 from typing import Optional
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -103,6 +104,10 @@ db.executescript(
         prize TEXT, winners INTEGER, ends_at INTEGER, host_id INTEGER, ended INTEGER DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS giveaway_entries (giveaway_id INTEGER, user_id INTEGER, PRIMARY KEY (giveaway_id, user_id));
+    CREATE TABLE IF NOT EXISTS roblox_links (
+        guild_id INTEGER, user_id INTEGER, roblox_id INTEGER, username TEXT, display_name TEXT, linked_at INTEGER,
+        PRIMARY KEY (guild_id, user_id)
+    );
     """
 )
 db.commit()
@@ -210,9 +215,20 @@ def sset(guild_id, key, value):
 
 
 def chan(guild: discord.Guild, key: str):
-    """A channel saved by /setup quick, e.g. chan(g, 'suspensions')."""
+    """A channel saved by /setup quick, e.g. chan(g, 'suspensions').
+    If it was never saved (or got deleted), look for it by name and remember it."""
     cid = sget(guild.id, key)
-    return guild.get_channel(cid) if cid else None
+    ch = guild.get_channel(cid) if cid else None
+    if ch:
+        return ch
+    names = [n for n, k in KEY_BY_NAME.items() if k == key]
+    for n in names:
+        plain = n.split("・", 1)[-1]
+        for c in guild.text_channels:
+            if c.name == n or c.name.split("・", 1)[-1] == plain:
+                sset(guild.id, key, c.id)
+                return c
+    return None
 
 
 async def post(guild: discord.Guild, key: str, e: discord.Embed, **kw):
@@ -557,8 +573,7 @@ async def setup_quick(interaction: discord.Interaction):
                   "**Free agency:** `/fa join` `/fa leave` `/fa list` `/trade`")
         await created["🤖・cmds"].send(embed=e)
 
-    panel_keys = {KEY_BY_NAME[n] for n in created if n in KEY_BY_NAME}
-    await post_panels(g, only=panel_keys)
+    panel_report = await post_panels(g)
     await refresh_team_list(g)
 
     e = embed("✅ Quick Setup Complete",
@@ -568,6 +583,9 @@ async def setup_quick(interaction: discord.Interaction):
               f"• Team Owner / Head Coach / Captain / Player / Free Agent roles are given out automatically\n\n"
               f"**Last step:** in Server Settings → Roles, drag my role **above** all of these so I can hand them out. "
               f"Old channels weren't touched, so delete any you don't need.", COLOR_GOOD)
+    e.add_field(name="Button panels", value="\n".join(panel_report)[:1024] or "None", inline=False)
+    e.add_field(name="Lock the server", value="Run `/setup verification channel:#✅・verification` to make people "
+                                               "verify with Roblox before they can see or type in anything.", inline=False)
     await interaction.followup.send(embed=e)
 
 
@@ -583,9 +601,9 @@ async def setup_panels(interaction: discord.Interaction, which: app_commands.Cho
     if not chan(interaction.guild, "tickets") and not chan(interaction.guild, "bail"):
         return await interaction.response.send_message("Run `/setup quick` first so I know which channels to use.", ephemeral=True)
     await interaction.response.defer(ephemeral=True, thinking=True)
-    await post_panels(interaction.guild, only=None if which.value == "all" else {which.value})
+    report = await post_panels(interaction.guild, only=None if which.value == "all" else {which.value}, force=True)
     await refresh_team_list(interaction.guild)
-    await interaction.followup.send("Panels posted! ✅", ephemeral=True)
+    await interaction.followup.send("\n".join(report) or "Nothing to post.", ephemeral=True)
 
 
 bot.tree.add_command(setup)
@@ -1498,18 +1516,177 @@ async def lfg_cmd(interaction: discord.Interaction, format: app_commands.Choice[
 
 # ------------------------------ Verification ------------------------------
 
-async def on_verify(interaction: discord.Interaction, parts):
-    rid = cfg(interaction.guild_id)["verified_role"]
-    role = interaction.guild.get_role(rid) if rid else None
-    if not role:
-        return await deny(interaction, "Verification isn't set up yet. Ask staff to run `/setup quick`.")
-    if role in interaction.user.roles:
-        return await deny(interaction, "You're already verified ✅")
+async def roblox_lookup(username: str):
+    """Returns {'id', 'name', 'displayName'} for a Roblox username, or None if it doesn't exist."""
+    url = "https://users.roblox.com/v1/usernames/users"
     try:
-        await interaction.user.add_roles(role, reason="Verified")
-    except discord.HTTPException:
-        return await deny(interaction, "I couldn't give you the role. Ask staff to move my role higher.")
-    await deny(interaction, "✅ You're verified! Welcome to PBL.")
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
+            async with http.post(url, json={"usernames": [username], "excludeBannedUsers": True}) as r:
+                if r.status != 200:
+                    return "error"
+                data = (await r.json()).get("data", [])
+                return data[0] if data else None
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return "error"
+
+
+class VerifyModal(discord.ui.Modal, title="✅ Verify with Roblox"):
+    username = discord.ui.TextInput(label="Your Roblox username", min_length=3, max_length=20,
+                                    placeholder="e.g. Builderman")
+
+    async def on_submit(self, interaction: discord.Interaction):
+        g, member = interaction.guild, interaction.user
+        rid = cfg(g.id)["verified_role"]
+        role = g.get_role(rid) if rid else None
+        if not role:
+            return await deny(interaction, "Verification isn't set up yet. Ask staff to run `/setup verification`.")
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        acct = await roblox_lookup(self.username.value.strip())
+        if acct == "error":
+            return await interaction.followup.send("Roblox didn't answer. Try again in a minute.", ephemeral=True)
+        if not acct:
+            return await interaction.followup.send(f"I couldn't find a Roblox account named **{self.username.value}**. "
+                                                   "Check the spelling (it's your username, not your display name).",
+                                                   ephemeral=True)
+        taken = q1("SELECT user_id FROM roblox_links WHERE guild_id=? AND roblox_id=? AND user_id != ?",
+                   g.id, acct["id"], member.id)
+        if taken:
+            return await interaction.followup.send("That Roblox account is already linked to someone else here. "
+                                                   "If it's yours, open a ticket.", ephemeral=True)
+        run("INSERT OR REPLACE INTO roblox_links VALUES (?,?,?,?,?,?)",
+            g.id, member.id, acct["id"], acct["name"], acct.get("displayName") or acct["name"], now())
+        try:
+            await member.add_roles(role, reason=f"Verified as Roblox {acct['name']}")
+        except discord.HTTPException:
+            return await interaction.followup.send("I couldn't give you the role. Ask staff to move my role higher.",
+                                                   ephemeral=True)
+        try:
+            await member.edit(nick=acct["name"][:32], reason="Roblox verification")
+        except discord.HTTPException:
+            pass  # can't rename the server owner or people above the bot
+        e = embed("✅ Verified", f"{member.mention} verified as **{acct['name']}**\n"
+                                f"https://www.roblox.com/users/{acct['id']}/profile", COLOR_GOOD)
+        await modlog(g, e)
+        await interaction.followup.send(f"✅ You're verified as **{acct['name']}**! Welcome to PBL 🏀", ephemeral=True)
+
+
+async def on_verify(interaction: discord.Interaction, parts):
+    await interaction.response.send_modal(VerifyModal())
+
+
+@bot.tree.command(name="whois", description="See which Roblox account someone verified with")
+async def whois_cmd(interaction: discord.Interaction, member: discord.Member):
+    r = q1("SELECT * FROM roblox_links WHERE guild_id=? AND user_id=?", interaction.guild_id, member.id)
+    if not r:
+        return await interaction.response.send_message(f"{member.mention} hasn't verified yet.", ephemeral=True)
+    e = embed(f"🔎 {member.display_name}", f"**Roblox:** [{r['username']}](https://www.roblox.com/users/{r['roblox_id']}/profile)\n"
+                                           f"**Display name:** {r['display_name']}\n**Verified:** <t:{r['linked_at']}:R>")
+    e.set_thumbnail(url=member.display_avatar.url)
+    await interaction.response.send_message(embed=e)
+
+
+async def apply_verification_lock(guild: discord.Guild, verified: discord.Role, verify_ch: discord.TextChannel):
+    """Unverified members only see the welcome area (read-only) and can't type anywhere.
+    Verified members see everything they could before."""
+    everyone = guild.default_role
+    staff = guild.get_role(cfg(guild.id)["staff_role"] or 0)
+    changed = 0
+    welcome_cat = verify_ch.category
+    for cat in guild.categories:
+        if cat.name in ("🛡️ ┃ STAFF", "🎫 ┃ OPEN TICKETS"):
+            continue  # already private
+        ow = cat.overwrites_for(everyone)
+        if ow.view_channel is False:
+            continue  # private category, leave it alone
+        try:
+            if cat == welcome_cat:
+                await cat.set_permissions(everyone, view_channel=True, send_messages=False, add_reactions=False,
+                                          create_public_threads=False)
+                await cat.set_permissions(verified, view_channel=True)
+            else:
+                await cat.set_permissions(everyone, view_channel=False, connect=False)
+                await cat.set_permissions(verified, view_channel=True, connect=True)
+                for keep in (staff, guild.me):  # staff and the bot never get locked out
+                    if keep:
+                        await cat.set_permissions(keep, view_channel=True, send_messages=True, connect=True)
+            changed += 1
+        except discord.HTTPException:
+            pass
+    # channels with their own permissions don't follow the category, so fix those too
+    for ch in guild.channels:
+        if isinstance(ch, discord.CategoryChannel) or ch.category is None:
+            continue
+        if ch.category.name in ("🛡️ ┃ STAFF", "🎫 ┃ OPEN TICKETS") or ch.permissions_synced:
+            continue
+        try:
+            if ch.category == welcome_cat:
+                await ch.set_permissions(everyone, view_channel=True, send_messages=False, add_reactions=False)
+            elif ch.overwrites_for(everyone).view_channel is not False:
+                cur = ch.overwrites_for(everyone)
+                cur.view_channel = False
+                await ch.set_permissions(everyone, overwrite=cur)
+                await ch.set_permissions(verified, view_channel=True)
+                if staff:
+                    sow = ch.overwrites_for(staff)
+                    sow.view_channel = True
+                    await ch.set_permissions(staff, overwrite=sow)
+        except discord.HTTPException:
+            pass
+    return changed
+
+
+@setup.command(name="verification", description="Post the Roblox verify panel and lock the server until people verify")
+@app_commands.describe(channel="Where the Verify button goes (default: this channel)",
+                       lock="Hide every channel from people who haven't verified (recommended)",
+                       keep_current_members="Give everyone already in the server the Verified role so they don't get locked out")
+async def setup_verification(interaction: discord.Interaction, channel: Optional[discord.TextChannel] = None,
+                             lock: bool = True, keep_current_members: bool = True):
+    g = interaction.guild
+    ch = channel or interaction.channel
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    rid = cfg(g.id)["verified_role"]
+    role = g.get_role(rid) if rid else None
+    if not role:
+        role = discord.utils.get(g.roles, name="✅ Verified") or await g.create_role(
+            name="✅ Verified", color=discord.Color.from_rgb(61, 220, 132), reason="Verification")
+        run("UPDATE config SET verified_role=? WHERE guild_id=?", role.id, g.id)
+    sset(g.id, "verification", ch.id)
+    report = await post_panels(g, only={"verification"}, force=True)
+    if report and report[0].startswith("❌"):
+        return await interaction.followup.send(report[0], ephemeral=True)
+    note = ""
+    if keep_current_members:
+        given = 0
+        for m in g.members:
+            if not m.bot and role not in m.roles:
+                try:
+                    await m.add_roles(role, reason="Already in the server when verification was turned on")
+                    given += 1
+                except discord.HTTPException:
+                    pass
+        note += f"\n\n👥 Gave the Verified role to **{given}** people already in the server."
+    if lock:
+        n = await apply_verification_lock(g, role, ch)
+        note += (f"\n\n🔒 Locked **{n}** categories. People who aren't verified now only see "
+                f"{ch.category.name if ch.category else 'the verify channel'} and can't type anywhere.")
+    await interaction.followup.send(f"✅ Verify panel posted in {ch.mention} using {role.mention}.{note}", ephemeral=True)
+
+
+@setup.command(name="unlock", description="Undo the verification lock so everyone can see channels again")
+async def setup_unlock(interaction: discord.Interaction):
+    g = interaction.guild
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    for cat in g.categories:
+        if cat.name in ("🛡️ ┃ STAFF", "🎫 ┃ OPEN TICKETS"):
+            continue
+        try:
+            ow = cat.overwrites_for(g.default_role)
+            ow.view_channel = None
+            ow.connect = None
+            await cat.set_permissions(g.default_role, overwrite=ow if not ow.is_empty() else None)
+        except discord.HTTPException:
+            pass
+    await interaction.followup.send("🔓 Unlocked. Everyone can see the normal channels again.", ephemeral=True)
 
 
 @bot.event
@@ -1702,46 +1879,84 @@ async def on_ticket(interaction: discord.Interaction, parts):
 
 # ------------------------------ Panels ------------------------------------
 
-async def post_panels(guild: discord.Guild, only=None):
-    """Posts the button panels. only = set of keys to post, or None for all."""
-    def want(k):
-        return only is None or k in only
+def panel_specs():
+    """key -> (embed, view) for every button panel."""
+    return {
+        "verification": (
+            embed("✅ Verify to Join PBL",
+                  "To see the rest of the server, verify with your **Roblox username**.\n\n"
+                  "1️⃣ Click **Verify** below\n2️⃣ Type your Roblox **username** (not display name)\n"
+                  "3️⃣ You get the ✅ Verified role and your nickname becomes your Roblox name\n\n"
+                  "*One Roblox account per person. Alts aren't allowed.*", COLOR_GOOD),
+            buttons(("✅ Verify", "cw:verify:go", discord.ButtonStyle.success))),
+        "tickets": (
+            embed("🎫 PBL Support",
+                  "Need staff? Pick a button below and a private channel will open for you.\n\n"
+                  "🆘 **General Help**: questions about anything\n"
+                  "🚨 **Report a Player**: cheating, toxicity, rule breaking\n"
+                  "⚖️ **Score Dispute**: a team war score is wrong\n"
+                  "🎁 **Claim a Prize**: you won a giveaway"),
+            buttons(("🆘 General Help", "cw:panel:help", discord.ButtonStyle.primary),
+                    ("🚨 Report a Player", "cw:panel:report", discord.ButtonStyle.danger),
+                    ("⚖️ Score Dispute", "cw:panel:dispute", discord.ButtonStyle.secondary),
+                    ("🎁 Claim a Prize", "cw:panel:prize", discord.ButtonStyle.success))),
+        "make_team": (
+            embed("🏗️ Start Your Own Team",
+                  "Want to own a team in PBL? Click below, fill in your team name, tag and color, "
+                  "and staff will review it. Once approved you become the 👑 **Team Owner**."),
+            buttons(("🏗️ Request a Team", "cw:panel:team", discord.ButtonStyle.success))),
+        "bail": (
+            embed("💸 Suspension Appeals",
+                  "Think your suspension was unfair, or you've learned your lesson? "
+                  "Click below to appeal. A private channel opens with staff."),
+            buttons(("💸 Appeal My Suspension", "cw:panel:bail", discord.ButtonStyle.primary))),
+        "suspension_rules": (
+            embed("📕 Suspension Rules",
+                  "**Toxicity / harassment**: 1 Day → 1 Week\n"
+                  "**Leaving a team war early**: 1 Day\n"
+                  "**No-showing a scheduled war**: 3 Days\n"
+                  "**Fake score report**: 1 Week\n"
+                  "**Cheating / exploiting / alts**: 1 Month → Permanent\n"
+                  "**Ban evasion**: Permanent\n\n"
+                  "While suspended you **can't** play team wars, join teams or enter giveaways.\n"
+                  "Appeal in the bail channel.\n\n*Staff can change these any time.*", COLOR_BAD),
+            None),
+    }
 
-    if want("verification") and chan(guild, "verification"):
-        await post(guild, "verification", embed("✅ Verify", "Click the button below to get access to the server."),
-                   view=buttons(("✅ Verify", "cw:verify:go", discord.ButtonStyle.success)))
-    if want("tickets") and chan(guild, "tickets"):
-        await post(guild, "tickets", embed("🎫 PBL Support",
-                                           "Need staff? Pick a button below and a private channel will open for you.\n\n"
-                                           "🆘 **General Help**: questions about anything\n"
-                                           "🚨 **Report a Player**: cheating, toxicity, rule breaking\n"
-                                           "⚖️ **Score Dispute**: a team war score is wrong\n"
-                                           "🎁 **Claim a Prize**: you won a giveaway"),
-                   view=buttons(("🆘 General Help", "cw:panel:help", discord.ButtonStyle.primary),
-                                ("🚨 Report a Player", "cw:panel:report", discord.ButtonStyle.danger),
-                                ("⚖️ Score Dispute", "cw:panel:dispute", discord.ButtonStyle.secondary),
-                                ("🎁 Claim a Prize", "cw:panel:prize", discord.ButtonStyle.success)))
-    if want("make_team") and chan(guild, "make_team"):
-        await post(guild, "make_team", embed("🏗️ Start Your Own Team",
-                                             "Want to own a team in PBL? Click below, fill in your team name, tag and color, "
-                                             "and staff will review it. Once approved you become the 👑 **Team Owner**."),
-                   view=buttons(("🏗️ Request a Team", "cw:panel:team", discord.ButtonStyle.success)))
-    if want("bail") and chan(guild, "bail"):
-        await post(guild, "bail", embed("💸 Suspension Appeals",
-                                        "Think your suspension was unfair, or you've learned your lesson? "
-                                        "Click below to appeal. A private channel opens with staff."),
-                   view=buttons(("💸 Appeal My Suspension", "cw:panel:bail", discord.ButtonStyle.primary)))
-    if want("suspension_rules") and chan(guild, "suspension_rules"):
-        await post(guild, "suspension_rules", embed(
-            "📕 Suspension Rules",
-            "**Toxicity / harassment**: 1 Day → 1 Week\n"
-            "**Leaving a team war early**: 1 Day\n"
-            "**No-showing a scheduled war**: 3 Days\n"
-            "**Fake score report**: 1 Week\n"
-            "**Cheating / exploiting / alts**: 1 Month → Permanent\n"
-            "**Ban evasion**: Permanent\n\n"
-            "While suspended you **can't** play team wars, join teams or enter giveaways.\n"
-            "Appeal in the bail channel.\n\n*Staff can change these any time.*", COLOR_BAD))
+
+PANEL_LABEL = {"verification": "✅ verification", "tickets": "🎫 tickets", "make_team": "🏗️ make-a-team",
+               "bail": "💸 bail", "suspension_rules": "📕 suspension-rules"}
+
+
+async def post_panels(guild: discord.Guild, only=None, force=False):
+    """Posts the button panels and returns a report line per panel.
+    only = set of keys (None = all). force = post a fresh copy even if one is already there."""
+    report = []
+    for key, (e, view) in panel_specs().items():
+        if only is not None and key not in only:
+            continue
+        ch = chan(guild, key)
+        if not ch:
+            report.append(f"❌ {PANEL_LABEL[key]}: I can't find that channel. Run `/setup quick` first.")
+            continue
+        old_id = sget(guild.id, f"panel_{key}")
+        if old_id:
+            try:
+                old = await ch.fetch_message(old_id)
+                if not force:
+                    report.append(f"✔️ {PANEL_LABEL[key]}: already posted")
+                    continue
+                await old.delete()
+            except discord.HTTPException:
+                pass  # it was deleted, post a new one
+        try:
+            msg = await ch.send(embed=e, view=view) if view else await ch.send(embed=e)
+            sset(guild.id, f"panel_{key}", msg.id)
+            report.append(f"✅ {PANEL_LABEL[key]}: posted in {ch.mention}")
+        except discord.HTTPException as ex:
+            report.append(f"❌ {PANEL_LABEL[key]}: couldn't post in {ch.mention} ({ex.text or ex.status}). "
+                          f"Make sure my role can see and send messages there.")
+    return report
 
 
 # ------------------------------ Background --------------------------------
