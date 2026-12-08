@@ -1061,6 +1061,7 @@ async def division_remove(interaction: discord.Interaction, team: str):
     if not c:
         return await interaction.response.send_message("Team not found.", ephemeral=True)
     run("UPDATE crews SET division=NULL WHERE id=?", c["id"])
+    await refresh_power_rankings(interaction.guild)
     await interaction.response.send_message(embed=embed("🏀 Division Removed", f"**{crew_label(c)}** has no division now."))
 
 
@@ -1437,6 +1438,7 @@ async def strike_cmd(interaction: discord.Interaction, team: str, reason: app_co
     await interaction.response.send_message(embed=e)
     await post(g, "team_strikes", e, content=f"<@&{c['role_id']}>" if c["role_id"] else None)
     await modlog(g, e)
+    await refresh_power_rankings(g)
 
 
 @bot.tree.command(name="unstrike", description="Remove a strike by its ID (staff only)")
@@ -1453,6 +1455,7 @@ async def unstrike_cmd(interaction: discord.Interaction, strike_id: int):
     await interaction.response.send_message(embed=e)
     await post(interaction.guild, "team_strikes", e)
     await modlog(interaction.guild, e)
+    await refresh_power_rankings(interaction.guild)
 
 
 @bot.tree.command(name="strikes", description="See a team's strikes")
@@ -1605,22 +1608,62 @@ async def end_giveaway(gw):
 
 # ---------------------------- Power rankings ------------------------------
 
-@bot.tree.command(name="powerrankings", description="Post power rankings from the standings (staff only)")
+@bot.tree.command(name="powerrankings", description="Re-post the live power rankings, with an optional note (staff only)")
 @app_commands.default_permissions(manage_messages=True)
 @staff_check()
 async def powerrankings_cmd(interaction: discord.Interaction, note: Optional[app_commands.Range[str, 0, 500]] = None):
+    """Re-posts the live power rankings message (with an optional staff note on top)."""
     g = interaction.guild
-    season = cfg(g.id)["season"]
-    e = division_embed(g.id, f"📈 Season {season} Power Rankings", note, strikes=True)
-    e.set_footer(text="Ranked by record in each division • ⚠️ = strikes")
-    msg = await post(g, "power_rankings", e)
-    await interaction.response.send_message("Power rankings posted!" if msg else "I can't find the power-rankings channel.",
-                                            ephemeral=True)
+    if note is not None:
+        sset_text(g.id, "pr_note", note)
+    ok = await refresh_power_rankings(g, repost=True)
+    await interaction.response.send_message("Power rankings updated! They now refresh by themselves." if ok
+                                            else "I can't find the power-rankings channel. Run `/setup quick`.", ephemeral=True)
+
+
+def sset_text(guild_id, key, text):
+    run("CREATE TABLE IF NOT EXISTS text_settings (guild_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (guild_id, key))")
+    run("INSERT OR REPLACE INTO text_settings VALUES (?,?,?)", guild_id, key, text)
+
+
+def sget_text(guild_id, key):
+    run("CREATE TABLE IF NOT EXISTS text_settings (guild_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (guild_id, key))")
+    row = q1("SELECT value FROM text_settings WHERE guild_id=? AND key=?", guild_id, key)
+    return row["value"] if row else None
+
+
+async def refresh_power_rankings(guild: discord.Guild, repost=False):
+    """Keeps ONE live message in the power-rankings channel: every team, grouped by division,
+    ranked by record. Edits it in place whenever results, rosters, divisions or strikes change."""
+    ch = chan(guild, "power_rankings")
+    if not ch:
+        return False
+    season = cfg(guild.id)["season"]
+    e = division_embed(guild.id, f"📈 Season {season} Power Rankings", sget_text(guild.id, "pr_note") or None, strikes=True)
+    e.set_footer(text="Ranked by record in each division • ⚠️ = strikes • Updates automatically")
+    mid = sget(guild.id, "pr_msg")
+    if mid:
+        try:
+            msg = await ch.fetch_message(mid)
+            if repost:
+                await msg.delete()
+            else:
+                await msg.edit(embed=e)
+                return True
+        except discord.HTTPException:
+            pass
+    try:
+        msg = await ch.send(embed=e)
+        sset(guild.id, "pr_msg", msg.id)
+        return True
+    except discord.HTTPException:
+        return False
 
 
 # --------------------------- Auto team list -------------------------------
 
 async def refresh_team_list(guild: discord.Guild):
+    await refresh_power_rankings(guild)
     ch = chan(guild, "team_list")
     if not ch:
         return
