@@ -191,26 +191,68 @@ def player_record(guild_id, user_id, season):
     return w, l
 
 
+# Staff levels, lowest to highest. Roles are sorted into these with /setup roles.
+LEVELS = {"lower_staff": 1, "staff": 2, "higher_staff": 3, "admin": 4}
+LEVEL_NAME = {1: "🔰 Lower Staff", 2: "🛡️ Staff", 3: "⚔️ Higher Staff", 4: "👑 Admin"}
+
+# Minimum level for each command. Anything not listed is open to everyone.
+COMMAND_LEVEL = {
+    # Lower Staff: handle tickets, give warnings, check things
+    "warn": 1, "warnings": 0, "poll": 1, "admin overview": 1,
+    # Staff: day-to-day league running
+    "unwarn": 2, "strike": 2, "unstrike": 2, "shame": 2, "announce": 2, "giveaway": 2, "activitycheck": 2,
+    "powerrankings": 2, "team create": 2, "division set": 2, "division remove": 2,
+    "admin setresult": 2, "admin void": 2, "admin forcesign": 2, "admin removeplayer": 2,
+    "admin fa join": 2, "admin fa remove": 2,
+    # Higher Staff: everything except admin commands
+    "suspend": 3, "unsuspend": 3, "admin deleteteam": 3, "admin rosterlock": 3,
+    "playoffs start": 3, "playoffs cancel": 3,
+    # Admin
+    "purge": 4,  # every /setup command is admin too (see GatedGroup)
+}
+
+
 def role_level_ids(guild_id, level):
     return {r["role_id"] for r in q("SELECT role_id FROM role_levels WHERE guild_id=? AND level=?", guild_id, level)}
 
 
-def is_admin(member: discord.Member) -> bool:
-    """Server owner, Administrator permission, or any role picked with /setup roles as Admin."""
+def staff_level(member: discord.Member) -> int:
+    """0 = regular member, 1 lower staff, 2 staff, 3 higher staff, 4 admin."""
+    if not isinstance(member, discord.Member):
+        return 0
     if member.guild.owner_id == member.id or member.guild_permissions.administrator:
-        return True
-    return any(r.id in role_level_ids(member.guild.id, "admin") for r in member.roles)
+        return 4
+    best = 0
+    mine = {r.id for r in member.roles}
+    for r in q("SELECT role_id, level FROM role_levels WHERE guild_id=?", member.guild.id):
+        if r["role_id"] in mine:
+            best = max(best, LEVELS.get(r["level"], 0))
+    staff_role = cfg(member.guild.id)["staff_role"]
+    if staff_role in mine and best < 2 and not q1("SELECT 1 FROM role_levels WHERE guild_id=? AND role_id=?",
+                                                    member.guild.id, staff_role):
+        best = 2  # PBL Staff counts as Staff unless you sorted it yourself
+    return best
+
+
+def has_level(member, level: int) -> bool:
+    return staff_level(member) >= level
+
+
+def is_admin(member: discord.Member) -> bool:
+    return has_level(member, 4)
 
 
 def is_staff(member: discord.Member) -> bool:
-    """Admins, the PBL Staff role, or any role picked with /setup roles as Staff."""
-    if is_admin(member):
-        return True
-    ids = role_level_ids(member.guild.id, "staff")
-    staff_role = cfg(member.guild.id)["staff_role"]
-    if staff_role:
-        ids.add(staff_role)
-    return any(r.id in ids for r in member.roles)
+    """Any staff level at all."""
+    return has_level(member, 1)
+
+
+def staff_roles_of(guild: discord.Guild):
+    """Every role that has any staff level, for ticket channel access."""
+    ids = {r["role_id"] for r in q("SELECT role_id FROM role_levels WHERE guild_id=?", guild.id)}
+    if cfg(guild.id)["staff_role"]:
+        ids.add(cfg(guild.id)["staff_role"])
+    return [r for r in (guild.get_role(i) for i in ids) if r]
 
 
 class GatedGroup(app_commands.Group):
@@ -222,6 +264,10 @@ class GatedGroup(app_commands.Group):
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         ok = is_admin(interaction.user) if self.level == "admin" else is_staff(interaction.user)
+        need = COMMAND_LEVEL.get(interaction.command.qualified_name if interaction.command else "", 0)
+        if ok and need and not has_level(interaction.user, need):
+            await interaction.response.send_message(f"You need **{LEVEL_NAME[need]}** or higher for this.", ephemeral=True)
+            return False
         if not ok:
             await interaction.response.send_message("Admins only." if self.level == "admin" else "Staff only.",
                                                     ephemeral=True)
@@ -364,7 +410,19 @@ def player_picker(war_id: int, crew_id: int, size: int) -> discord.ui.View:
 # --------------------------------------------------------------------------
 intents = discord.Intents.default()
 intents.members = True
-bot = commands.Bot(command_prefix="!", intents=intents)
+class PBLTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        cmd = interaction.command
+        if cmd is None or interaction.guild is None:
+            return True
+        need = COMMAND_LEVEL.get(cmd.qualified_name, 0)
+        if need and not has_level(interaction.user, need):
+            await interaction.response.send_message(f"You need **{LEVEL_NAME[need]}** or higher for this.", ephemeral=True)
+            return False
+        return True
+
+
+bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=PBLTree)
 
 
 @bot.event
@@ -645,50 +703,84 @@ async def setup_panels(interaction: discord.Interaction, which: app_commands.Cho
 
 
 
-@setup.command(name="roles", description="Pick which roles count as Staff or Admin for bot commands")
-@app_commands.describe(action="Add or remove a role", role="The role", level="Staff = mod commands, Admin = everything")
-@app_commands.choices(action=[app_commands.Choice(name="➕ Add", value="add"), app_commands.Choice(name="➖ Remove", value="remove"),
-                              app_commands.Choice(name="📋 Show list", value="list")],
-                      level=[app_commands.Choice(name="🛡️ Staff", value="staff"), app_commands.Choice(name="👑 Admin", value="admin")])
+# Your server's roles, sorted into levels by name (used by /setup roles action:Auto-sort)
+AUTO_SORT = {
+    "community admin": "admin", "president": "admin",
+    "senior authority": "higher_staff", "server manager": "higher_staff", "enforcement lead": "higher_staff",
+    "head mod": "higher_staff",
+    "senior mod": "staff", "moderator": "staff", "🛡️ pbl staff": "staff", "pbl staff": "staff",
+    "trial moderator": "lower_staff",
+}
+
+
+def roles_overview(g: discord.Guild) -> discord.Embed:
+    lines = []
+    for key, lvl in sorted(LEVELS.items(), key=lambda kv: -kv[1]):
+        ids = role_level_ids(g.id, key)
+        lines.append(f"**{LEVEL_NAME[lvl]}**\n" + (" ".join(f"<@&{i}>" for i in ids) or "*none*"))
+    what = ("\n\n__What each level can do__ (each level can also do everything below it)\n"
+            "🔰 **Lower Staff**: claim/close tickets, `/warn`, `/poll`, `/admin overview`\n"
+            "🛡️ **Staff**: + `/team create`, `/strike`, `/unwarn`, `/announce`, `/giveaway`, `/activitycheck`, divisions, "
+            "`/admin setresult` `void` `forcesign` `removeplayer` `fa`, approve team tickets\n"
+            "⚔️ **Higher Staff**: + `/suspend`, `/unsuspend`, lift suspensions in bail tickets, `/admin deleteteam`, "
+            "`/admin rosterlock`, `/playoffs start/cancel`\n"
+            "👑 **Admin**: + every `/setup` command, `/purge`, new season\n\n"
+            "*The server owner and anyone with the Administrator permission are always Admin.*")
+    return embed("🛡️ Staff Levels", "\n\n".join(lines) + what, COLOR_GOOD)
+
+
+@setup.command(name="roles", description="Sort your roles into Lower Staff, Staff, Higher Staff or Admin")
+@app_commands.describe(action="What to do", role="The role (for Set / Remove)", level="The level (for Set)")
+@app_commands.choices(action=[app_commands.Choice(name="✨ Auto-sort my staff roles", value="auto"),
+                              app_commands.Choice(name="➕ Set a role's level", value="add"),
+                              app_commands.Choice(name="➖ Remove a role", value="remove"),
+                              app_commands.Choice(name="📋 Show levels", value="list")],
+                      level=[app_commands.Choice(name="🔰 Lower Staff", value="lower_staff"),
+                             app_commands.Choice(name="🛡️ Staff", value="staff"),
+                             app_commands.Choice(name="⚔️ Higher Staff", value="higher_staff"),
+                             app_commands.Choice(name="👑 Admin", value="admin")])
 async def setup_roles(interaction: discord.Interaction, action: app_commands.Choice[str],
                       role: Optional[discord.Role] = None, level: Optional[app_commands.Choice[str]] = None):
     g = interaction.guild
-    if action.value != "list":
-        # only the real top (owner / Administrator) can hand out admin power, so admin roles can't promote themselves
-        if level and level.value == "admin" and not (g.owner_id == interaction.user.id
-                                                     or interaction.user.guild_permissions.administrator):
-            return await interaction.response.send_message("Only the server owner or someone with the **Administrator** "
-                                                           "permission can pick Admin roles.", ephemeral=True)
-        if not role:
-            return await interaction.response.send_message("Pick a role.", ephemeral=True)
-        if role.is_default():
-            return await interaction.response.send_message("You can't make @everyone staff.", ephemeral=True)
-        if action.value == "add":
-            if not level:
-                return await interaction.response.send_message("Pick a level: Staff or Admin.", ephemeral=True)
-            run("INSERT OR REPLACE INTO role_levels VALUES (?,?,?)", g.id, role.id, level.value)
-            msg = f"{role.mention} now counts as **{level.name}**."
-        else:
-            current = q1("SELECT level FROM role_levels WHERE guild_id=? AND role_id=?", g.id, role.id)
-            if current and current["level"] == "admin" and not (g.owner_id == interaction.user.id
-                                                                or interaction.user.guild_permissions.administrator):
-                return await interaction.response.send_message("Only the owner or an Administrator can remove an Admin role.",
-                                                               ephemeral=True)
-            run("DELETE FROM role_levels WHERE guild_id=? AND role_id=?", g.id, role.id)
-            msg = f"{role.mention} is no longer Staff or Admin for the bot."
-        await modlog(g, embed("🛡️ Bot Roles Changed", f"{msg}\nBy {interaction.user.mention}"))
-    else:
-        msg = ""
-    admins = " ".join(f"<@&{r}>" for r in role_level_ids(g.id, "admin")) or "*none, just the owner and Administrator permission*"
-    staff_ids = role_level_ids(g.id, "staff")
-    if cfg(g.id)["staff_role"]:
-        staff_ids.add(cfg(g.id)["staff_role"])
-    staff = " ".join(f"<@&{r}>" for r in staff_ids) or "*none*"
-    e = embed("🛡️ Bot Roles", (msg + "\n\n" if msg else "") +
-              f"**👑 Admin** (everything: setup, purge, new season, plus all staff commands)\n{admins}\n\n"
-              f"**🛡️ Staff** (suspend, warn, strike, tickets, team create, /admin, announcements…)\n{staff}", COLOR_GOOD)
-    await interaction.response.send_message(embed=e, ephemeral=True)
+    top = g.owner_id == interaction.user.id or interaction.user.guild_permissions.administrator
+    if action.value == "list":
+        return await interaction.response.send_message(embed=roles_overview(g), ephemeral=True)
 
+    if action.value == "auto":
+        done = []
+        for r in g.roles:
+            lvl = AUTO_SORT.get(r.name.strip().lower())
+            if not lvl or (lvl == "admin" and not top):
+                continue
+            run("INSERT OR REPLACE INTO role_levels VALUES (?,?,?)", g.id, r.id, lvl)
+            done.append(f"{r.mention} → {LEVEL_NAME[LEVELS[lvl]]}")
+        msg = "Sorted:\n" + ("\n".join(done) or "No matching roles found.")
+        await modlog(g, embed("🛡️ Staff Levels Auto-sorted", f"{msg}\nBy {interaction.user.mention}"))
+        e = roles_overview(g)
+        e.description = msg + "\n\n" + e.description
+        return await interaction.response.send_message(embed=e, ephemeral=True)
+
+    if not role:
+        return await interaction.response.send_message("Pick a role.", ephemeral=True)
+    if role.is_default():
+        return await interaction.response.send_message("You can't make @everyone staff.", ephemeral=True)
+    current = q1("SELECT level FROM role_levels WHERE guild_id=? AND role_id=?", g.id, role.id)
+    # only the owner / Administrator can hand out or take away Admin, so nobody can promote themselves
+    if ((level and level.value == "admin") or (current and current["level"] == "admin")) and not top:
+        return await interaction.response.send_message("Only the server owner or someone with the **Administrator** "
+                                                       "permission can change Admin roles.", ephemeral=True)
+    if action.value == "add":
+        if not level:
+            return await interaction.response.send_message("Pick a level.", ephemeral=True)
+        run("INSERT OR REPLACE INTO role_levels VALUES (?,?,?)", g.id, role.id, level.value)
+        msg = f"{role.mention} is now **{level.name}**."
+    else:
+        run("DELETE FROM role_levels WHERE guild_id=? AND role_id=?", g.id, role.id)
+        msg = f"{role.mention} no longer has a staff level."
+    await modlog(g, embed("🛡️ Staff Levels Changed", f"{msg}\nBy {interaction.user.mention}"))
+    e = roles_overview(g)
+    e.description = msg + "\n\n" + e.description
+    await interaction.response.send_message(embed=e, ephemeral=True)
 
 bot.tree.add_command(setup)
 
@@ -2095,11 +2187,10 @@ async def ticket_category(guild: discord.Guild):
     cat = discord.utils.get(guild.categories, name="🎫 ┃ OPEN TICKETS")
     if cat:
         return cat
-    staff = guild.get_role(cfg(guild.id)["staff_role"] or 0)
     ow = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
           guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)}
-    if staff:
-        ow[staff] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+    for r in staff_roles_of(guild):
+        ow[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
     return await guild.create_category("🎫 ┃ OPEN TICKETS", overwrites=ow, reason="Ticket system")
 
 
@@ -2117,8 +2208,8 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
                                             read_message_history=True),
           g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True,
                                             read_message_history=True)}
-    if staff:
-        ow[staff] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+    for r in staff_roles_of(g):
+        ow[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
     tid = run("INSERT INTO tickets (guild_id, user_id, kind, data, status, created_at) VALUES (?,?,?,?, 'open', ?)",
               g.id, user.id, kind, json.dumps(data), now())
     name = f"{emoji}・{kind}-{tid:04d}-{user.name}"[:95]
@@ -2171,8 +2262,8 @@ async def on_ticket(interaction: discord.Interaction, parts):
         return await interaction.response.send_message(embed=embed("🙋 Claimed", f"{interaction.user.mention} is handling this ticket."))
 
     if action == "approve":
-        if not staff:
-            return await deny(interaction, "Only staff can approve teams.")
+        if not has_level(interaction.user, 2):
+            return await deny(interaction, "You need 🛡️ Staff or higher to approve teams.")
         data = json.loads(t["data"] or "{}")
         owner = g.get_member(t["user_id"])
         if not owner:
@@ -2185,8 +2276,8 @@ async def on_ticket(interaction: discord.Interaction, parts):
         return await interaction.response.send_message(embed=result)
 
     if action == "unsuspend":
-        if not staff:
-            return await deny(interaction, "Only staff can lift suspensions.")
+        if not has_level(interaction.user, 3):
+            return await deny(interaction, "You need ⚔️ Higher Staff or higher to lift suspensions.")
         if not is_suspended(g.id, t["user_id"]):
             return await deny(interaction, "They aren't suspended anymore.")
         e = await lift_suspension(g, t["user_id"], interaction.user.mention, f"Appeal accepted (ticket #{tid})")
