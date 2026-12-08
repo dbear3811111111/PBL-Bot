@@ -2959,6 +2959,47 @@ async def background_extra():
         await end_activity_check(c)
 
 
+# ==========================================================================
+#  PURGE (admins only)
+# ==========================================================================
+
+@bot.tree.command(name="purge", description="Delete every message in this channel (admins only)")
+@app_commands.default_permissions(administrator=True)
+async def purge_cmd(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("Only admins can use this.", ephemeral=True)
+    if not interaction.channel.permissions_for(interaction.guild.me).manage_messages:
+        return await interaction.response.send_message("I need **Manage Messages** in this channel to do that.", ephemeral=True)
+    await interaction.response.send_message(
+        embed=embed("⚠️ Delete everything?", f"This deletes **every message** in {interaction.channel.mention}. "
+                                            f"It can't be undone.", COLOR_BAD),
+        view=buttons(("🗑️ Yes, delete everything", f"cw:purge:yes:{interaction.channel.id}", discord.ButtonStyle.danger)),
+        ephemeral=True)
+
+
+async def on_purge(interaction: discord.Interaction, parts):
+    if not interaction.user.guild_permissions.administrator:
+        return await deny(interaction, "Only admins can use this.")
+    ch = interaction.guild.get_channel(int(parts[3]))
+    if not ch:
+        return await deny(interaction, "That channel is gone.")
+    await interaction.response.edit_message(embed=embed("🗑️ Deleting…", "This can take a while if there are old messages.",
+                                                        COLOR_BAD), view=None)
+    total = 0
+    try:
+        while True:
+            # recent messages (under 14 days old) are deleted in fast batches, older ones one at a time
+            gone = await ch.purge(limit=500, bulk=True, reason=f"/purge by {interaction.user}")
+            total += len(gone)
+            if len(gone) < 500:
+                break
+    except discord.HTTPException as ex:
+        return await interaction.followup.send(f"Stopped after deleting {total} messages: {ex.text or ex}", ephemeral=True)
+    await interaction.followup.send(f"🗑️ Deleted **{total}** messages from {ch.mention}.", ephemeral=True)
+    await modlog(interaction.guild, embed("🗑️ Channel Purged", f"{interaction.user.mention} deleted **{total}** messages "
+                                                              f"in {ch.mention}.", COLOR_BAD))
+
+
 # ------------------------------ Background --------------------------------
 
 @tasks.loop(seconds=60)
@@ -2996,7 +3037,7 @@ async def on_interaction(interaction: discord.Interaction):
         handler = {"offer": on_offer, "war": on_war, "trade": on_trade,
                    "played": on_played, "disband": on_disband, "gw": on_giveaway,
                    "ticket": on_ticket, "panel": on_panel, "verify": on_verify,
-                   "act": on_activity}[parts[1]]
+                   "act": on_activity, "purge": on_purge}[parts[1]]
         await handler(interaction, parts)
     except Exception as ex:  # keep the bot alive and tell the user
         print("Interaction error:", ex)
