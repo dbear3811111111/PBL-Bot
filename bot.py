@@ -1206,6 +1206,48 @@ async def admin_deletecrew(interaction: discord.Interaction, name: str):
     await interaction.followup.send(f"Deleted **{crew_label(c)}**.")
 
 
+admin_fa = app_commands.Group(name="fa", description="Staff free agent tools", parent=admin)
+
+
+@admin_fa.command(name="join", description="Force someone onto the free agent list")
+@app_commands.describe(player="Who to make a free agent", note="Optional note, like position or availability")
+async def admin_fa_join(interaction: discord.Interaction, player: discord.Member,
+                        note: Optional[app_commands.Range[str, 0, 200]] = None):
+    if not await staff_only(interaction):
+        return
+    g = interaction.guild
+    if player.bot:
+        return await interaction.response.send_message("A bot can't be a free agent.", ephemeral=True)
+    if membership(g.id, player.id):
+        return await interaction.response.send_message(f"{player.mention} is on a team. Release them first.", ephemeral=True)
+    if is_suspended(g.id, player.id):
+        return await interaction.response.send_message(f"{player.mention} is suspended and can't be a free agent.", ephemeral=True)
+    if q1("SELECT 1 FROM free_agents WHERE guild_id=? AND user_id=?", g.id, player.id):
+        return await interaction.response.send_message(f"{player.mention} is already a free agent.", ephemeral=True)
+    run("INSERT OR REPLACE INTO free_agents VALUES (?,?,?,?)", g.id, player.id, note or "", int(time.time()))
+    await sync_ranks(g, player.id)
+    e = embed("🆓 New Free Agent", f"{player.mention}\n{note or ''}\n\n*Added by staff ({interaction.user.mention})*")
+    e.set_thumbnail(url=player.display_avatar.url)
+    await interaction.response.send_message(embed=e, ephemeral=bool(chan(g, "free_agents")))
+    if not await post(g, "free_agents", e):
+        await log(g, "transactions_ch", e)
+    await modlog(g, e)
+
+
+@admin_fa.command(name="remove", description="Take someone off the free agent list")
+async def admin_fa_remove(interaction: discord.Interaction, player: discord.Member):
+    if not await staff_only(interaction):
+        return
+    g = interaction.guild
+    if not q1("SELECT 1 FROM free_agents WHERE guild_id=? AND user_id=?", g.id, player.id):
+        return await interaction.response.send_message(f"{player.mention} isn't a free agent.", ephemeral=True)
+    run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, player.id)
+    await sync_ranks(g, player.id)
+    e = embed("🆓 Free Agent Removed", f"{player.mention} was taken off the free agent list by {interaction.user.mention}.")
+    await interaction.response.send_message(embed=e, ephemeral=True)
+    await modlog(g, e)
+
+
 @admin.command(name="forcesign", description="Sign a free agent straight onto a team, no offer needed")
 @app_commands.describe(player="A free agent (must be on the /fa list)", team="The team to put them on")
 @app_commands.autocomplete(team=crew_autocomplete)
