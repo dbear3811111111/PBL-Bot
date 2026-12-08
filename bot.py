@@ -84,6 +84,9 @@ for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role"
     except sqlite3.OperationalError:
         pass  # already there
 for _sql in ("ALTER TABLE crews ADD COLUMN division TEXT",
+             "ALTER TABLE suspensions ADD COLUMN length TEXT",
+             "ALTER TABLE suspensions ADD COLUMN offense TEXT",
+             "ALTER TABLE suspensions ADD COLUMN price REAL",
              "ALTER TABLE wars ADD COLUMN kind TEXT DEFAULT 'regular'",
              "ALTER TABLE wars ADD COLUMN accepted_at INTEGER",
              "ALTER TABLE wars ADD COLUMN playoff_match INTEGER"):
@@ -1511,8 +1514,89 @@ def staff_role_mention(guild: discord.Guild) -> str:
     return f"<@&{rid}>" if rid else ""
 
 
-DURATIONS = {"1 Day": 86400, "3 Days": 3 * 86400, "1 Week": 7 * 86400, "2 Weeks": 14 * 86400,
-             "1 Month": 30 * 86400, "Permanent": 0}
+DURATIONS = {"1 Day": 86400, "3 Days": 3 * 86400, "1 Week": 7 * 86400, "1 Month": 30 * 86400, "Ban": 0}
+
+# Each offense: label, then its tiers in order (1st time, 2nd time, ...) with the bail price for each.
+OFFENSES = {
+    "backdooring": ("🚪 Backdooring a team", [("1 Day", 5), ("3 Days", 10), ("1 Week", 15), ("1 Month", 25), ("Ban", 35)]),
+    "noshow":      ("👻 No-showing a scheduled war", [("3 Days", 5), ("1 Week", 7), ("1 Month", 15)]),
+    "fakescore":   ("📝 Fake score report", [("1 Week", 10), ("1 Month", 20), ("Ban", 25)]),
+    "cheating":    ("💻 Cheating / exploiting", [("1 Week", 15), ("1 Month", 25), ("Ban", 35)]),
+    "banevasion":  ("🥷 Ban evasion", [("Ban", 50)]),
+}
+WARN_OFFENSE = ("⚠️ 3 warnings", "3 Days", 5)   # automatic suspension from /warn
+OFFENSE_LIMIT = 5                              # 5th offense of any kind = automatic ban
+AUTO_BAN_PRICE = 50
+
+
+def offense_label(key):
+    if key == "warnings":
+        return WARN_OFFENSE[0]
+    return OFFENSES[key][0] if key in OFFENSES else (key or "Other")
+
+
+def tier_price(guild_id, offense, tier):
+    """Bail for this offense at this tier (staff can change it with /setup bail)."""
+    custom = sget_text(guild_id, f"bail_{offense}_{tier}")
+    if custom:
+        return float(custom)
+    for t, p in OFFENSES.get(offense, ("", []))[1]:
+        if t == tier:
+            return float(p)
+    if offense == "warnings":
+        return float(WARN_OFFENSE[2])
+    return float(AUTO_BAN_PRICE if tier == "Ban" else 5)
+
+
+def offense_count(guild_id, user_id, offense=None):
+    if offense:
+        return q1("SELECT COUNT(*) AS n FROM suspensions WHERE guild_id=? AND user_id=? AND offense=?",
+                  guild_id, user_id, offense)["n"]
+    return q1("SELECT COUNT(*) AS n FROM suspensions WHERE guild_id=? AND user_id=?", guild_id, user_id)["n"]
+
+
+async def apply_suspension(guild: discord.Guild, member: discord.Member, offense: str, tier: Optional[str],
+                           reason: str, mod: discord.abc.User):
+    """Suspends someone for an offense. Picks the tier from how many times they've done it before,
+    and turns it into a ban on their 5th offense. Returns the announcement embed."""
+    total = offense_count(guild.id, member.id) + 1
+    auto_ban = total >= OFFENSE_LIMIT
+    if auto_ban:
+        tier = "Ban"
+    elif not tier:
+        if offense == "warnings":
+            tier = WARN_OFFENSE[1]
+        else:
+            tiers = OFFENSES[offense][1]
+            tier = tiers[min(offense_count(guild.id, member.id, offense), len(tiers) - 1)][0]
+    price = tier_price(guild.id, offense, tier)  # offenses without a Ban tier fall back to AUTO_BAN_PRICE
+    secs = DURATIONS.get(tier, 0)
+    ends = now() + secs if secs else None
+    run("UPDATE suspensions SET active=0 WHERE guild_id=? AND user_id=? AND active=1", guild.id, member.id)
+    sid = run("INSERT INTO suspensions (guild_id, user_id, reason, mod_id, created_at, ends_at, length, offense, price) "
+              "VALUES (?,?,?,?,?,?,?,?,?)", guild.id, member.id, reason, mod.id, now(), ends, tier, offense, price)
+    run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", guild.id, member.id)
+    await set_suspended_role(guild, member.id, True)
+    until = f"<t:{ends}:F> (<t:{ends}:R>)" if ends else "**Never (ban)**"
+    title = f"⛔ BANNED — Offense {total}/{OFFENSE_LIMIT}" if tier == "Ban" else f"🚫 Suspension #{sid} — Offense {total}/{OFFENSE_LIMIT}"
+    e = embed(title, f"**Player:** {member.mention}\n**Offense:** {offense_label(offense)}\n**Punishment:** {tier}\n"
+                     f"**Ends:** {until}\n**Bail:** ${price:.2f}\n**Details:** {reason}\n**By:** {mod.mention}"
+                     + (f"\n\n🚨 **{OFFENSE_LIMIT} offenses = automatic ban.**" if auto_ban else
+                        (f"\n\n⚠️ {OFFENSE_LIMIT - total} more offense{'s' if OFFENSE_LIMIT - total != 1 else ''} "
+                         f"until an automatic ban." if total >= OFFENSE_LIMIT - 2 else "")), COLOR_BAD)
+    await post(guild, "suspensions", e)
+    await modlog(guild, e)
+    try:
+        bail = chan(guild, "bail")
+        await member.send(embed=embed(
+            f"{'⛔ You were banned' if tier == 'Ban' else '🚫 You were suspended'} in {guild.name}",
+            f"**Offense:** {offense_label(offense)} (offense {total}/{OFFENSE_LIMIT})\n**Punishment:** {tier}\n"
+            f"**Ends:** {until}\n**Details:** {reason}\n\nYou can't play in team wars or join teams while suspended."
+            + (f"\n\n💵 **Bail:** ${price:.2f} on Cash App to **{cashtag(guild.id)}**. Go to {bail.mention} and click "
+               f"**Pay Bail**, or appeal there." if bail else ""), COLOR_BAD))
+    except discord.HTTPException:
+        pass
+    return e
 GIVEAWAY_LENGTHS = {"1 Hour": 3600, "6 Hours": 6 * 3600, "12 Hours": 12 * 3600, "1 Day": 86400,
                     "3 Days": 3 * 86400, "1 Week": 7 * 86400}
 NUMBER_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"]
@@ -1538,36 +1622,38 @@ async def set_suspended_role(guild: discord.Guild, user_id: int, on: bool):
     await give_role(guild, user_id, cfg(guild.id)["suspended_role"], on)
 
 
-@bot.tree.command(name="suspend", description="Suspend a player (staff only)")
-@app_commands.describe(player="Who to suspend", length="How long", reason="Why they're suspended")
-@app_commands.choices(length=[app_commands.Choice(name=k, value=k) for k in DURATIONS])
+@bot.tree.command(name="suspend", description="Suspend a player for an offense (staff only)")
+@app_commands.describe(player="Who to suspend", offense="What they did",
+                       details="What happened (optional)",
+                       punishment="Only if you need to override the automatic punishment")
+@app_commands.choices(offense=[app_commands.Choice(name=v[0], value=k) for k, v in OFFENSES.items()],
+                      punishment=[app_commands.Choice(name=k, value=k) for k in DURATIONS])
 @staff_check()
-async def suspend_cmd(interaction: discord.Interaction, player: discord.Member,
-                      length: app_commands.Choice[str], reason: app_commands.Range[str, 3, 300]):
+async def suspend_cmd(interaction: discord.Interaction, player: discord.Member, offense: app_commands.Choice[str],
+                      details: Optional[app_commands.Range[str, 0, 300]] = None,
+                      punishment: Optional[app_commands.Choice[str]] = None):
     g = interaction.guild
     if player.bot or is_staff(player) and not is_admin(interaction.user):
         return await interaction.response.send_message("You can't suspend that person.", ephemeral=True)
-    secs = DURATIONS[length.value]
-    ends = now() + secs if secs else None
-    run("UPDATE suspensions SET active=0 WHERE guild_id=? AND user_id=? AND active=1", g.id, player.id)
-    sid = run("INSERT INTO suspensions (guild_id, user_id, reason, mod_id, created_at, ends_at) VALUES (?,?,?,?,?,?)",
-              g.id, player.id, reason, interaction.user.id, now(), ends)
-    run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", g.id, player.id)
-    await set_suspended_role(g, player.id, True)
-    until = f"<t:{ends}:F> (<t:{ends}:R>)" if ends else "**Permanent**"
-    e = embed(f"🚫 Suspension #{sid}", f"**Player:** {player.mention}\n**Length:** {length.value}\n**Ends:** {until}\n"
-                                      f"**Reason:** {reason}\n**By:** {interaction.user.mention}", COLOR_BAD)
-    await interaction.response.send_message(embed=e)
-    await post(g, "suspensions", e)
-    await modlog(g, e)
-    try:
-        bail = chan(g, "bail")
-        await player.send(embed=embed(f"🚫 You were suspended in {g.name}",
-                                      f"**Length:** {length.value}\n**Ends:** {until}\n**Reason:** {reason}\n\n"
-                                      f"You can't play in team wars or join teams while suspended."
-                                      + (f"\nTo appeal, go to {bail.mention}." if bail else ""), COLOR_BAD))
-    except discord.HTTPException:
-        pass
+    await interaction.response.defer(thinking=True)
+    e = await apply_suspension(g, player, offense.value, punishment.value if punishment else None,
+                               details or offense.name, interaction.user)
+    await interaction.followup.send(embed=e)
+
+
+@bot.tree.command(name="offenses", description="See someone's offense history")
+async def offenses_cmd(interaction: discord.Interaction, player: Optional[discord.Member] = None):
+    player = player or interaction.user
+    if player.id != interaction.user.id and not is_staff(interaction.user):
+        return await interaction.response.send_message("You can only see your own offenses.", ephemeral=True)
+    rows = q("SELECT * FROM suspensions WHERE guild_id=? AND user_id=? ORDER BY created_at", interaction.guild_id, player.id)
+    lines = [f"**{i}.** <t:{r['created_at']}:d> {offense_label(r['offense'])} → **{susp_length(r)}**"
+             + (" 🔴 active" if r["active"] and (r["ends_at"] is None or r["ends_at"] > now()) else "")
+             for i, r in enumerate(rows, 1)]
+    await interaction.response.send_message(embed=embed(
+        f"📕 {player.display_name}: {len(rows)}/{OFFENSE_LIMIT} offenses",
+        ("\n".join(lines) or "No offenses. Clean record! 😇") + f"\n\n*{OFFENSE_LIMIT} offenses = automatic ban.*",
+        COLOR_BAD if rows else COLOR_GOOD), ephemeral=True)
 
 
 async def lift_suspension(guild: discord.Guild, user_id: int, by: str, reason: str):
@@ -2141,6 +2227,68 @@ async def on_member_join(member: discord.Member):
         pass
 
 
+# ---------------------------------- Bail ----------------------------------
+
+DEFAULT_CASHTAG = "$triccsonuf"
+
+
+def susp_length(s) -> str:
+    """The punishment of a suspension, like '1 Week' or 'Ban'."""
+    if not s:
+        return "1 Day"
+    if s["length"]:
+        return "Ban" if s["length"] == "Permanent" else s["length"]
+    if not s["ends_at"]:
+        return "Ban"
+    secs = s["ends_at"] - s["created_at"]
+    return min(DURATIONS, key=lambda k: abs((DURATIONS[k] or 10 ** 9) - secs))
+
+
+def bail_price(guild_id, s) -> float:
+    """Bail for a suspension row (the price saved when they were suspended)."""
+    if s and s["price"] is not None:
+        return float(s["price"])
+    return tier_price(guild_id, s["offense"] if s else "", susp_length(s))
+
+
+def cashtag(guild_id) -> str:
+    return sget_text(guild_id, "cashtag") or DEFAULT_CASHTAG
+
+
+def bail_price_list(guild_id) -> str:
+    lines = []
+    for key, (label, tiers) in OFFENSES.items():
+        lines.append(f"**{label}**\n" + " → ".join(f"{t} ${tier_price(guild_id, key, t):g}" for t, _ in tiers))
+    return ("\n".join(lines) + f"\n\n🚨 **{OFFENSE_LIMIT} offenses of any kind = automatic ban**"
+            f"\nPay bail to **{cashtag(guild_id)}** on Cash App")
+
+
+@setup.command(name="bail", description="Change a bail price, or the Cash App people pay")
+@app_commands.describe(offense="Which offense", punishment="Which punishment of that offense", price="Price in dollars",
+                       cash_app="The $cashtag people pay, like $triccsonuf")
+@app_commands.choices(offense=[app_commands.Choice(name=v[0], value=k) for k, v in OFFENSES.items()],
+                      punishment=[app_commands.Choice(name=k, value=k) for k in DURATIONS])
+async def setup_bail(interaction: discord.Interaction, offense: Optional[app_commands.Choice[str]] = None,
+                     punishment: Optional[app_commands.Choice[str]] = None,
+                     price: Optional[app_commands.Range[float, 0, 1000]] = None,
+                     cash_app: Optional[app_commands.Range[str, 2, 30]] = None):
+    g = interaction.guild_id
+    changed = []
+    if offense and punishment and price is not None:
+        if punishment.value not in [t for t, _ in OFFENSES[offense.value][1]]:
+            return await interaction.response.send_message(f"{offense.name} doesn't have a {punishment.name} punishment.",
+                                                           ephemeral=True)
+        sset_text(g, f"bail_{offense.value}_{punishment.value}", f"{price:.2f}")
+        changed.append(f"**{offense.name} → {punishment.name}** bail is now **${price:.2f}**")
+    if cash_app:
+        tag = cash_app if cash_app.startswith("$") else "$" + cash_app
+        sset_text(g, "cashtag", tag)
+        changed.append(f"Payments now go to **{tag}**")
+    await interaction.response.send_message(embed=embed("💵 Bail Prices", ("\n".join(changed) + "\n\n" if changed else "")
+                                                        + bail_price_list(g) + "\n\nRun `/setup panels which:All of them` "
+                                                        "to update the bail and rules panels.", COLOR_GOOD), ephemeral=True)
+
+
 # -------------------------------- Tickets ---------------------------------
 
 TICKET_KINDS = {
@@ -2150,6 +2298,7 @@ TICKET_KINDS = {
     "prize":   ("🎁", "Claim a Prize"),
     "team":    ("🏗️", "Team Request"),
     "bail":    ("💸", "Suspension Appeal"),
+    "bailpay": ("💵", "Bail Payment"),
 }
 
 
@@ -2170,11 +2319,15 @@ class TicketModal(discord.ui.Modal):
                      ("color", "Team color (like Orange, Navy, or #FF7A1A)", False),
                      ("details", "Anything else staff should know?", True)],
             "bail": [("details", "Why should your suspension be lifted?", True)],
+            "bailpay": [("cashapp", "Your Cash App $cashtag or name", False),
+                        ("amount", "How much did you send?", False),
+                        ("details", "Anything else? (paste a payment screenshot link)", True)],
         }[kind]
         for key, label, long in spec:
             item = discord.ui.TextInput(label=label[:45], style=discord.TextStyle.paragraph if long else discord.TextStyle.short,
                                         max_length=1000 if long else 50,
-                                        required=not (kind == "team" and key in ("tag", "details")))
+                                        required=not ((kind == "team" and key in ("tag", "details"))
+                                                      or (kind == "bailpay" and key == "details")))
             self.fields[key] = item
             self.add_item(item)
 
@@ -2216,20 +2369,25 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
     ch = await g.create_text_channel(name, category=cat, overwrites=ow, topic=f"{label} ticket for {user} (#{tid})",
                                      reason="Ticket opened")
     run("UPDATE tickets SET channel_id=? WHERE id=?", ch.id, tid)
-    pretty = {"details": "Details", "who": "Reported player", "war": "War #", "name": "Team name", "tag": "Tag", "color": "Color"}
+    pretty = {"details": "Details", "who": "Reported player", "war": "War #", "name": "Team name", "tag": "Tag", "color": "Color",
+              "cashapp": "Cash App", "amount": "Amount sent"}
     e = embed(f"{emoji} {label} — Ticket #{tid}", f"Opened by {user.mention}\nStaff will be with you soon.")
     for k, v in data.items():
         if v:
             e.add_field(name=pretty.get(k, k), value=v[:1000], inline=k != "details")
-    if kind == "bail":
+    if kind in ("bail", "bailpay"):
         s = is_suspended(g.id, user.id)
         e.add_field(name="Suspension", value=(f"#{s['id']} — {s['reason'][:200]}\n" +
-                                              (f"Ends <t:{s['ends_at']}:R>" if s["ends_at"] else "Permanent")) if s else "Not currently suspended",
-                    inline=False)
+                                              (f"Ends <t:{s['ends_at']}:R>" if s["ends_at"] else "Permanent")
+                                              + f"\nOffense: **{offense_label(s['offense'])}** • Punishment: **{susp_length(s)}** • Bail: **${bail_price(g.id, s):.2f}**")
+                    if s else "Not currently suspended", inline=False)
+    if kind == "bailpay":
+        e.add_field(name="Staff", value=f"Check the Cash App account **{cashtag(g.id)}** for this payment, then lift the "
+                                        f"suspension. If it's not there, close the ticket.", inline=False)
     items = [("🙋 Claim", f"cw:ticket:claim:{tid}", discord.ButtonStyle.secondary)]
     if kind == "team":
         items.append(("✅ Approve Team", f"cw:ticket:approve:{tid}", discord.ButtonStyle.success))
-    if kind == "bail":
+    if kind in ("bail", "bailpay"):
         items.append(("🔓 Lift Suspension", f"cw:ticket:unsuspend:{tid}", discord.ButtonStyle.success))
     items.append(("🔒 Close", f"cw:ticket:close:{tid}", discord.ButtonStyle.danger))
     await ch.send(content=f"{user.mention} {staff_role_mention(g)}", embed=e, view=buttons(*items),
@@ -2240,8 +2398,22 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
 
 async def on_panel(interaction: discord.Interaction, parts):
     kind = parts[2]
-    if kind == "bail" and not is_suspended(interaction.guild_id, interaction.user.id):
-        return await deny(interaction, "You're not suspended, so there's nothing to appeal 🙂")
+    if kind in ("bail", "bailinfo", "bailpay") and not is_suspended(interaction.guild_id, interaction.user.id):
+        return await deny(interaction, "You're not suspended, so there's nothing to appeal or pay 🙂")
+    if kind == "bailinfo":
+        s = is_suspended(interaction.guild_id, interaction.user.id)
+        length = f"{offense_label(s['offense'])} → {susp_length(s)}"
+        price = bail_price(interaction.guild_id, s)
+        tag = cashtag(interaction.guild_id)
+        e = embed("💵 Pay Your Bail",
+                  f"Your suspension: **{length}**\nBail: **${price:.2f}**\n\n"
+                  f"**1.** Open Cash App and send **${price:.2f}** to **{tag}**\n"
+                  f"**2.** In the note, put your Discord name: **{interaction.user.name}**\n"
+                  f"**3.** Click **✅ I've Paid** below and fill in the form\n\n"
+                  f"Staff check the payment and lift your suspension. Payments without your Discord name in the note "
+                  f"may not be found.", discord.Color.from_rgb(0, 214, 50))
+        return await interaction.response.send_message(
+            embed=e, view=buttons(("✅ I've Paid", "cw:panel:bailpay", discord.ButtonStyle.success)), ephemeral=True)
     if kind == "team" and membership(interaction.guild_id, interaction.user.id):
         return await deny(interaction, "You're already on a team. Leave it before requesting a new one.")
     await interaction.response.send_modal(TicketModal(kind))
@@ -2311,7 +2483,7 @@ async def on_ticket(interaction: discord.Interaction, parts):
 
 # ------------------------------ Panels ------------------------------------
 
-def panel_specs():
+def panel_specs(guild):
     """key -> (embed, view) for every button panel."""
     return {
         "verification": (
@@ -2338,20 +2510,19 @@ def panel_specs():
                   "and staff will review it. Once approved you become the 👑 **Team Owner**."),
             buttons(("🏗️ Request a Team", "cw:panel:team", discord.ButtonStyle.success))),
         "bail": (
-            embed("💸 Suspension Appeals",
-                  "Think your suspension was unfair, or you've learned your lesson? "
-                  "Click below to appeal. A private channel opens with staff."),
-            buttons(("💸 Appeal My Suspension", "cw:panel:bail", discord.ButtonStyle.primary))),
+            embed("💸 Bail & Appeals",
+                  "Suspended? You have two ways out early:\n\n"
+                  "💵 **Pay Bail**: pay the bail for your suspension length on Cash App and staff lift it.\n"
+                  "💸 **Appeal**: think it was unfair? Tell staff why.\n\n"
+                  "__Bail prices__\n" + bail_price_list(guild.id)),
+            buttons(("💵 Pay Bail", "cw:panel:bailinfo", discord.ButtonStyle.success),
+                    ("💸 Appeal My Suspension", "cw:panel:bail", discord.ButtonStyle.primary))),
         "suspension_rules": (
             embed("📕 Suspension Rules",
-                  "**Toxicity / harassment**: 1 Day → 1 Week\n"
-                  "**Leaving a team war early**: 1 Day\n"
-                  "**No-showing a scheduled war**: 3 Days\n"
-                  "**Fake score report**: 1 Week\n"
-                  "**Cheating / exploiting / alts**: 1 Month → Permanent\n"
-                  "**Ban evasion**: Permanent\n\n"
-                  "While suspended you **can't** play team wars, join teams or enter giveaways.\n"
-                  "Appeal in the bail channel.\n\n*Staff can change these any time.*", COLOR_BAD),
+                  "Each time you break the same rule, the punishment goes up a step. "
+                  "Prices are the bail to get out early.\n\n" + bail_price_list(guild.id) +
+                  "\n\nWhile suspended you **can't** play team wars, join teams or enter giveaways.\n"
+                  "Pay bail or appeal in the bail channel.\n\n*Staff can change these any time.*", COLOR_BAD),
             None),
     }
 
@@ -2364,7 +2535,7 @@ async def post_panels(guild: discord.Guild, only=None, force=False):
     """Posts the button panels and returns a report line per panel.
     only = set of keys (None = all). force = post a fresh copy even if one is already there."""
     report = []
-    for key, (e, view) in panel_specs().items():
+    for key, (e, view) in panel_specs(guild).items():
         if only is not None and key not in only:
             continue
         ch = chan(guild, key)
@@ -2796,21 +2967,7 @@ def active_warnings(guild_id, user_id):
 
 
 async def auto_suspend(guild: discord.Guild, member: discord.Member, seconds: int, reason: str):
-    ends = now() + seconds
-    run("UPDATE suspensions SET active=0 WHERE guild_id=? AND user_id=? AND active=1", guild.id, member.id)
-    sid = run("INSERT INTO suspensions (guild_id, user_id, reason, mod_id, created_at, ends_at) VALUES (?,?,?,?,?,?)",
-              guild.id, member.id, reason, bot.user.id, now(), ends)
-    run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", guild.id, member.id)
-    await set_suspended_role(guild, member.id, True)
-    e = embed(f"🚫 Suspension #{sid} (automatic)", f"**Player:** {member.mention}\n**Ends:** <t:{ends}:F> (<t:{ends}:R>)\n"
-                                                  f"**Reason:** {reason}", COLOR_BAD)
-    await post(guild, "suspensions", e)
-    await modlog(guild, e)
-    try:
-        await member.send(embed=embed(f"🚫 You were suspended in {guild.name}", f"**Ends:** <t:{ends}:R>\n**Reason:** {reason}",
-                                      COLOR_BAD))
-    except discord.HTTPException:
-        pass
+    await apply_suspension(guild, member, "warnings", None, reason, bot.user)
 
 
 @bot.tree.command(name="warn", description="Warn a player (staff only). 3 warnings = automatic 3 day suspension")
