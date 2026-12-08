@@ -83,10 +83,14 @@ for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role"
         db.execute(f"ALTER TABLE config ADD COLUMN {col} INTEGER")
     except sqlite3.OperationalError:
         pass  # already there
-try:
-    db.execute("ALTER TABLE crews ADD COLUMN division TEXT")
-except sqlite3.OperationalError:
-    pass
+for _sql in ("ALTER TABLE crews ADD COLUMN division TEXT",
+             "ALTER TABLE wars ADD COLUMN kind TEXT DEFAULT 'regular'",
+             "ALTER TABLE wars ADD COLUMN accepted_at INTEGER",
+             "ALTER TABLE wars ADD COLUMN playoff_match INTEGER"):
+    try:
+        db.execute(_sql)
+    except sqlite3.OperationalError:
+        pass  # column already there
 db.commit()
 db.executescript(
     """
@@ -160,8 +164,8 @@ def roster(crew_id):
 def crew_record(crew_id, season):
     """Returns (wins, losses, points_for, points_against) from confirmed wars."""
     w = l = pf = pa = 0
-    for war in q("SELECT * FROM wars WHERE season=? AND status='confirmed' AND (crew_a=? OR crew_b=?)",
-                 season, crew_id, crew_id):
+    for war in q("SELECT * FROM wars WHERE season=? AND status='confirmed' AND COALESCE(kind,'regular') != 'playoff' "
+                 "AND (crew_a=? OR crew_b=?)", season, crew_id, crew_id):
         mine, theirs = (war["score_a"], war["score_b"]) if war["crew_a"] == crew_id else (war["score_b"], war["score_a"])
         pf += mine
         pa += theirs
@@ -708,7 +712,9 @@ async def crew_info(interaction: discord.Interaction, name: Optional[str] = None
              for p in players]
     e = embed(crew_label(c))
     e.add_field(name="Division", value=c["division"] or NO_DIVISION, inline=False)
-    e.add_field(name=f"Season {season} Record", value=f"**{w}-{l}**  (PF {pf} / PA {pa})", inline=False)
+    sk, sn = streak(c["id"], season)
+    e.add_field(name=f"Season {season} Record", value=f"**{w}-{l}**  (PF {pf} / PA {pa})"
+                + (f"\nStreak: **{sk}{sn}**{streak_badge(c['id'], season)}" if sn else ""), inline=False)
     e.add_field(name=f"Roster ({len(players)}/{cfg(g.id)['roster_limit']})",
                 value="\n".join(lines) or "Empty", inline=False)
     await interaction.response.send_message(embed=e)
@@ -735,6 +741,9 @@ async def crew_sign(interaction: discord.Interaction, player: discord.Member):
         return await interaction.response.send_message("That player is already on a team.", ephemeral=True)
     if is_suspended(g.id, player.id):
         return await interaction.response.send_message("That player is suspended and can't be signed.", ephemeral=True)
+    blocked = move_block(g.id, player.id)
+    if blocked:
+        return await interaction.response.send_message(blocked, ephemeral=True)
     if len(roster(c["id"])) >= cfg(g.id)["roster_limit"]:
         return await interaction.response.send_message("Your roster is full.", ephemeral=True)
     if q1("SELECT 1 FROM offers WHERE crew_id=? AND user_id=? AND status='pending'", c["id"], player.id):
@@ -766,7 +775,11 @@ async def crew_release(interaction: discord.Interaction, player: discord.Member)
         return await interaction.response.send_message("You can't release the Team Owner. Use `/team transfer` first.", ephemeral=True)
     if m["rank"] in ("coach", "co") and membership(g.id, interaction.user.id)["rank"] != "captain":
         return await interaction.response.send_message("Only the Team Owner can release a Head Coach or Captain.", ephemeral=True)
+    blocked = move_block(g.id)
+    if blocked:
+        return await interaction.response.send_message(blocked, ephemeral=True)
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", g.id, player.id)
+    start_cooldown(g.id, player.id)
     await give_role(g, player.id, c["role_id"], False)
     await sync_ranks(g, player.id)
     e = embed("❌ Released", f"{player.mention} was released from **{crew_label(c)}**.", COLOR_BAD)
@@ -783,7 +796,11 @@ async def crew_leave(interaction: discord.Interaction):
     if m["rank"] == "captain":
         return await interaction.response.send_message("Team Owners must `/team transfer` or `/team disband` first.", ephemeral=True)
     c = crew_by_id(m["crew_id"])
+    blocked = move_block(g.id)
+    if blocked:
+        return await interaction.response.send_message(blocked, ephemeral=True)
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
+    start_cooldown(g.id, interaction.user.id)
     await give_role(g, interaction.user.id, c["role_id"], False)
     await sync_ranks(g, interaction.user.id)
     e = embed("🚪 Left Team", f"{interaction.user.mention} left **{crew_label(c)}**.", COLOR_BAD)
@@ -938,6 +955,7 @@ async def war_report(interaction: discord.Interaction, war_id: int,
         embed=e, view=buttons(("⚠️ Dispute", f"cw:war:dispute:{war_id}", discord.ButtonStyle.danger)))
     await log(g, "results_ch", embed("🏆 Final Result", f"**{war_title(w)}**\n**{sa} - {sb}**\n\n"
                                                        f"Winner: **{crew_label(winner)}**", COLOR_GOOD))
+    await after_war_final(g, war_id)
     size = FORMAT_SIZE[w["format"]]
     await interaction.followup.send(f"Pick **everyone who played**, from both teams (up to {size * 2}). "
                                     "This is what counts toward player stats:",
@@ -999,7 +1017,8 @@ def division_embed(guild_id, title, note=None, strikes=False):
         for i, (c, w, l, diff) in enumerate(rows, 1):
             medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`{i}.`")
             st = len(active_strikes(c["id"])) if strikes else 0
-            lines.append(f"{medal} **{crew_label(c)}** — **{w}-{l}** ({diff:+})" + (f" ⚠️{st}" if st else ""))
+            lines.append(f"{medal} **{crew_label(c)}** — **{w}-{l}** ({diff:+})" + streak_badge(c["id"], cfg(guild_id)["season"])
+                         + (f" ⚠️{st}" if st else ""))
         text = "\n".join(lines)
         # an embed field holds 1024 characters, so long divisions spill into extra fields
         part = 1
@@ -1084,24 +1103,9 @@ async def leaderboard(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed(f"⭐ Season {season} Player Leaderboard", "\n".join(lines) or "No games yet."))
 
 
-@bot.tree.command(name="stats", description="Player stats")
+@bot.tree.command(name="stats", description="Show a player card")
 async def stats(interaction: discord.Interaction, player: Optional[discord.Member] = None):
-    player = player or interaction.user
-    g = interaction.guild_id
-    season = cfg(g)["season"]
-    w, l = player_record(g, player.id, season)
-    m = membership(g, player.id)
-    c = crew_by_id(m["crew_id"]) if m else None
-    career_w = career_l = 0
-    for s in range(1, season + 1):
-        a, b = player_record(g, player.id, s)
-        career_w, career_l = career_w + a, career_l + b
-    e = embed(f"📊 {player.display_name}")
-    e.set_thumbnail(url=player.display_avatar.url)
-    e.add_field(name="Team", value=crew_label(c) if c else "Free Agent")
-    e.add_field(name=f"Season {season}", value=f"{w}-{l}")
-    e.add_field(name="Career", value=f"{career_w}-{career_l}")
-    await interaction.response.send_message(embed=e)
+    await player_card(interaction, player or interaction.user)
 
 
 # ------------------------------- /fa -------------------------------------
@@ -1156,6 +1160,9 @@ async def trade(interaction: discord.Interaction, give: discord.Member, receive:
         return await interaction.response.send_message("`receive` must be on a different team.", ephemeral=True)
     if mg["rank"] == "captain" or mr["rank"] == "captain":
         return await interaction.response.send_message("Team Owners can't be traded.", ephemeral=True)
+    blocked = move_block(g.id)
+    if blocked:
+        return await interaction.response.send_message(blocked, ephemeral=True)
     other = crew_by_id(mr["crew_id"])
     tid = run("INSERT INTO trades (guild_id, crew_a, crew_b, give_user, get_user, status) VALUES (?,?,?,?,?, 'pending')",
               g.id, mine["id"], other["id"], give.id, receive.id)
@@ -1192,6 +1199,7 @@ async def admin_setresult(interaction: discord.Interaction, war_id: int,
     e = embed("🛠️ Result Set by Staff", f"{war_title(w)}\nFinal: **{score_a} - {score_b}**", COLOR_GOOD)
     await interaction.response.send_message(embed=e)
     await log(interaction.guild, "results_ch", e)
+    await after_war_final(interaction.guild, war_id)
 
 
 @admin.command(name="deleteteam", description="Force-delete a team")
@@ -1296,6 +1304,7 @@ async def admin_removeplayer(interaction: discord.Interaction, player: discord.M
         return await interaction.response.send_message("That's the Team Owner — use `/admin deleteteam` or have them transfer.", ephemeral=True)
     c = crew_by_id(m["crew_id"])
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", interaction.guild_id, player.id)
+    start_cooldown(interaction.guild_id, player.id)
     await give_role(interaction.guild, player.id, c["role_id"], False)
     await sync_ranks(interaction.guild, player.id)
     e = embed("🛠️ Removed by Staff", f"{player.mention} removed from **{crew_label(c)}**.", COLOR_BAD)
@@ -1439,6 +1448,7 @@ async def strike_cmd(interaction: discord.Interaction, team: str, reason: app_co
     await post(g, "team_strikes", e, content=f"<@&{c['role_id']}>" if c["role_id"] else None)
     await modlog(g, e)
     await refresh_power_rankings(g)
+    await refresh_strike_board(g, repost=True)
 
 
 @bot.tree.command(name="unstrike", description="Remove a strike by its ID (staff only)")
@@ -1456,6 +1466,7 @@ async def unstrike_cmd(interaction: discord.Interaction, strike_id: int):
     await post(interaction.guild, "team_strikes", e)
     await modlog(interaction.guild, e)
     await refresh_power_rankings(interaction.guild)
+    await refresh_strike_board(interaction.guild, repost=True)
 
 
 @bot.tree.command(name="strikes", description="See a team's strikes")
@@ -1632,6 +1643,46 @@ def sget_text(guild_id, key):
     return row["value"] if row else None
 
 
+async def refresh_strike_board(guild: discord.Guild, repost=False):
+    """One live message in team-strikes listing every team and its strikes (worst first).
+    repost=True moves it back to the bottom of the channel (used right after a new strike post)."""
+    ch = chan(guild, "team_strikes")
+    if not ch:
+        return False
+    rows = []
+    for c in q("SELECT * FROM crews WHERE guild_id=?", guild.id):
+        rows.append((len(active_strikes(c["id"])), c))
+    rows.sort(key=lambda r: (-r[0], r[1]["name"].lower()))
+    lines = []
+    for n, c in rows:
+        bar = "🟥" * min(n, 3) + "⬛" * max(0, 3 - n)
+        flag = " 🚨 **review**" if n >= 3 else (" ✅" if n == 0 else "")
+        lines.append(f"{bar} **{crew_label(c)}** — {n}/3{flag}")
+    text = "\n".join(lines) or "No teams yet."
+    if len(text) > 4000:
+        text = text[:3990] + "\n…"
+    e = embed("⚠️ Team Strikes", text, COLOR_BAD)
+    e.set_footer(text="3 strikes = staff review • /strikes team to see reasons • Updates automatically")
+    e.timestamp = discord.utils.utcnow()
+    mid = sget(guild.id, "strike_msg")
+    if mid:
+        try:
+            msg = await ch.fetch_message(mid)
+            if repost:
+                await msg.delete()
+            else:
+                await msg.edit(embed=e)
+                return True
+        except discord.HTTPException:
+            pass
+    try:
+        msg = await ch.send(embed=e)
+        sset(guild.id, "strike_msg", msg.id)
+        return True
+    except discord.HTTPException:
+        return False
+
+
 async def refresh_power_rankings(guild: discord.Guild, repost=False):
     """Keeps ONE live message in the power-rankings channel: every team, grouped by division,
     ranked by record. Edits it in place whenever results, rosters, divisions or strikes change."""
@@ -1664,6 +1715,7 @@ async def refresh_power_rankings(guild: discord.Guild, repost=False):
 
 async def refresh_team_list(guild: discord.Guild):
     await refresh_power_rankings(guild)
+    await refresh_strike_board(guild)
     ch = chan(guild, "team_list")
     if not ch:
         return
@@ -2166,6 +2218,747 @@ async def post_panels(guild: discord.Guild, only=None, force=False):
     return report
 
 
+# ==========================================================================
+#  ROSTER LOCK + TRANSFER COOLDOWN
+# ==========================================================================
+
+def roster_locked(guild_id) -> bool:
+    return bool(sget(guild_id, "roster_lock"))
+
+
+def cooldown_hours(guild_id) -> int:
+    v = sget(guild_id, "cooldown_hours")
+    return 24 if v is None else v
+
+
+def start_cooldown(guild_id, user_id):
+    hours = cooldown_hours(guild_id)
+    if hours > 0:
+        sset(guild_id, f"cd_{user_id}", now() + hours * 3600)
+
+
+def move_block(guild_id, user_id=None):
+    """Why a roster move can't happen right now, or None if it can."""
+    if roster_locked(guild_id):
+        return "🔒 Rosters are **locked** right now, so no signings, releases or trades."
+    if user_id:
+        until = sget(guild_id, f"cd_{user_id}")
+        if until and until > now():
+            return f"⏳ <@{user_id}> left a team recently and can't join a new one until <t:{until}:R>."
+    return None
+
+
+@admin.command(name="rosterlock", description="Lock or unlock all rosters (no signings, releases or trades)")
+@app_commands.choices(state=[app_commands.Choice(name="🔒 Lock", value=1), app_commands.Choice(name="🔓 Unlock", value=0)])
+async def admin_rosterlock(interaction: discord.Interaction, state: app_commands.Choice[int]):
+    if not await staff_only(interaction):
+        return
+    sset(interaction.guild_id, "roster_lock", state.value)
+    e = embed("🔒 Rosters Locked" if state.value else "🔓 Rosters Unlocked",
+              "No signings, releases, leaving or trades until staff unlock them." if state.value
+              else "Teams can sign, release and trade again.", COLOR_BAD if state.value else COLOR_GOOD)
+    await interaction.response.send_message(embed=e)
+    await log(interaction.guild, "transactions_ch", e)
+    await post(interaction.guild, "announcements", e)
+
+
+@setup.command(name="cooldown", description="Hours a player must wait to join a new team after leaving one (0 = off)")
+async def setup_cooldown(interaction: discord.Interaction, hours: app_commands.Range[int, 0, 336]):
+    sset(interaction.guild_id, "cooldown_hours", hours)
+    await interaction.response.send_message(embed=embed("⏳ Transfer Cooldown",
+                                                        f"Players now wait **{hours} hours** after leaving a team." if hours
+                                                        else "Transfer cooldown is **off**.", COLOR_GOOD))
+
+
+# ==========================================================================
+#  WIN STREAKS + HEAD TO HEAD
+# ==========================================================================
+
+def streak(crew_id, season):
+    """('W', 3) means 3 wins in a row. ('', 0) if no games."""
+    kind, n = "", 0
+    for war in q("SELECT * FROM wars WHERE season=? AND status='confirmed' AND (crew_a=? OR crew_b=?) ORDER BY id DESC",
+                 season, crew_id, crew_id):
+        mine, theirs = (war["score_a"], war["score_b"]) if war["crew_a"] == crew_id else (war["score_b"], war["score_a"])
+        r = "W" if mine > theirs else "L"
+        if not kind:
+            kind = r
+        if r != kind:
+            break
+        n += 1
+    return kind, n
+
+
+def streak_badge(crew_id, season) -> str:
+    kind, n = streak(crew_id, season)
+    if kind == "W" and n >= 2:
+        return f" 🔥{n}"
+    if kind == "L" and n >= 3:
+        return f" 🧊{n}"
+    return ""
+
+
+@bot.tree.command(name="h2h", description="Head-to-head record between two teams")
+@app_commands.autocomplete(team1=crew_autocomplete, team2=crew_autocomplete)
+async def h2h_cmd(interaction: discord.Interaction, team1: str, team2: str):
+    g = interaction.guild_id
+    a, b = crew_by_name(g, team1), crew_by_name(g, team2)
+    if not a or not b or a["id"] == b["id"]:
+        return await interaction.response.send_message("Pick two different teams.", ephemeral=True)
+    wars = q("SELECT * FROM wars WHERE guild_id=? AND status='confirmed' AND "
+             "((crew_a=? AND crew_b=?) OR (crew_a=? AND crew_b=?)) ORDER BY id DESC",
+             g, a["id"], b["id"], b["id"], a["id"])
+    aw = bw = ap = bp = 0
+    recent = []
+    for w in wars:
+        sa_, sb_ = (w["score_a"], w["score_b"]) if w["crew_a"] == a["id"] else (w["score_b"], w["score_a"])
+        ap += sa_
+        bp += sb_
+        if sa_ > sb_:
+            aw += 1
+        else:
+            bw += 1
+        if len(recent) < 5:
+            win = crew_label(a) if sa_ > sb_ else crew_label(b)
+            recent.append(f"`#{w['id']}` S{w['season']} • **{sa_}-{sb_}** • {win} won"
+                          + (" 🏆 *playoffs*" if (w["kind"] or "") == "playoff" else ""))
+    e = embed(f"⚔️ {crew_label(a)} vs {crew_label(b)}",
+              f"**{crew_label(a)}**: {aw} wins\n**{crew_label(b)}**: {bw} wins\n"
+              f"Points: {ap} - {bp}\nGames: {len(wars)}")
+    e.add_field(name="Last 5", value="\n".join(recent) or "They haven't played yet.", inline=False)
+    await interaction.response.send_message(embed=e)
+
+
+# ==========================================================================
+#  AUTO VOID
+# ==========================================================================
+
+def void_hours(guild_id) -> int:
+    v = sget(guild_id, "void_hours")
+    return 24 if v is None else v
+
+
+@setup.command(name="voidhours", description="Hours after a war is accepted before it's voided if nobody reports (0 = off)")
+async def setup_voidhours(interaction: discord.Interaction, hours: app_commands.Range[int, 0, 336]):
+    sset(interaction.guild_id, "void_hours", hours)
+    await interaction.response.send_message(embed=embed("⚪ Auto Void",
+                                                        f"Unreported wars are voided **{hours} hours** after they're accepted." if hours
+                                                        else "Auto void is **off**.", COLOR_GOOD))
+
+
+async def void_war(guild: discord.Guild, w, reason: str):
+    run("UPDATE wars SET status='void' WHERE id=?", w["id"])
+    e = embed("⚪ War Voided", f"**{war_title(w)}**\n{reason}\n\nNo one wins. It doesn't count for either team.",
+              discord.Color.light_grey())
+    await log(guild, "results_ch", e)
+    await modlog(guild, e)
+
+
+@admin.command(name="void", description="Void a war so it counts for nobody")
+async def admin_void(interaction: discord.Interaction, war_id: int, reason: Optional[app_commands.Range[str, 0, 200]] = None):
+    if not await staff_only(interaction):
+        return
+    w = q1("SELECT * FROM wars WHERE id=? AND guild_id=?", war_id, interaction.guild_id)
+    if not w:
+        return await interaction.response.send_message("War not found.", ephemeral=True)
+    if (w["kind"] or "") == "playoff":
+        return await interaction.response.send_message("That's a playoff game. Use `/admin setresult` to decide it instead.",
+                                                       ephemeral=True)
+    await void_war(interaction.guild, w, f"Voided by {interaction.user.mention}" + (f": {reason}" if reason else ""))
+    await interaction.response.send_message(f"War #{war_id} voided.", ephemeral=True)
+
+
+async def auto_void_tick():
+    for w in q("SELECT * FROM wars WHERE status='accepted' AND accepted_at IS NOT NULL AND COALESCE(kind,'regular') != 'playoff'"):
+        guild = bot.get_guild(w["guild_id"])
+        hours = void_hours(w["guild_id"])
+        if guild and hours and w["accepted_at"] + hours * 3600 <= now():
+            await void_war(guild, w, f"Nobody reported a score within {hours} hours.")
+
+
+# ==========================================================================
+#  PLAYOFFS
+# ==========================================================================
+
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS playoffs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, season INTEGER, size INTEGER, format TEXT,
+        name TEXT, status TEXT, champion INTEGER, created_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS playoff_matches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, playoff_id INTEGER, round INTEGER, slot INTEGER,
+        crew_a INTEGER, crew_b INTEGER, seed_a INTEGER, seed_b INTEGER, winner INTEGER, war_id INTEGER
+    );
+    """
+)
+db.commit()
+
+
+def seed_order(n):
+    """Bracket order so 1 meets n, and 1 and 2 can only meet in the final."""
+    order = [1]
+    while len(order) < n:
+        size = len(order) * 2
+        order = [x for s in order for x in (s, size + 1 - s)]
+    return order
+
+
+def round_name(teams_left):
+    return {2: "Finals", 4: "Semifinals", 8: "Quarterfinals", 16: "Round of 16"}.get(teams_left, f"Round of {teams_left}")
+
+
+def overall_ranking(guild_id, division=None):
+    season = cfg(guild_id)["season"]
+    rows = []
+    for c in q("SELECT * FROM crews WHERE guild_id=?", guild_id):
+        if division and (c["division"] or "").lower() != division.lower():
+            continue
+        w, l, pf, pa = crew_record(c["id"], season)
+        rows.append((c, w, l, pf - pa))
+    rows.sort(key=lambda r: (-r[1], r[2], -r[3], r[0]["name"].lower()))
+    return rows
+
+
+async def create_playoff_war(guild, p, match, rnd_label):
+    wid = run("""INSERT INTO wars (guild_id, season, crew_a, crew_b, format, scheduled, status, created_at, kind,
+                 accepted_at, playoff_match) VALUES (?,?,?,?,?,?, 'accepted', ?, 'playoff', ?, ?)""",
+              guild.id, p["season"], match["crew_a"], match["crew_b"], p["format"], f"🏆 {p['name']} • {rnd_label}",
+              now(), now(), match["id"])
+    run("UPDATE playoff_matches SET war_id=? WHERE id=?", wid, match["id"])
+    w = q1("SELECT * FROM wars WHERE id=?", wid)
+    a, b = crew_by_id(match["crew_a"]), crew_by_id(match["crew_b"])
+    pings = " ".join(f"<@&{c['role_id']}>" for c in (a, b) if c and c["role_id"])
+    e = embed(f"🏆 Playoff Game — {rnd_label}",
+              f"**War #{wid}** • ({match['seed_a']}) {crew_label(a)} vs ({match['seed_b']}) {crew_label(b)}\n"
+              f"Format: **{p['format']}**\n\nPlay it, then a team leader runs `/war report war_id:{wid}`.\n"
+              f"Playoff games don't auto-void and don't count in regular-season standings.", COLOR_GOOD)
+    ch_id = cfg(guild.id)["wars_ch"]
+    ch = guild.get_channel(ch_id) if ch_id else None
+    if ch:
+        try:
+            await ch.send(content=pings or None, embed=e)
+        except discord.HTTPException:
+            pass
+    return w
+
+
+def bracket_embed(p):
+    matches = q("SELECT * FROM playoff_matches WHERE playoff_id=? ORDER BY round, slot", p["id"])
+    e = embed(f"🏆 {p['name']} Bracket", f"Season {p['season']} • {p['size']} teams • {p['format']}"
+              + (f"\n\n👑 **CHAMPIONS: {crew_label(crew_by_id(p['champion']))}** 👑" if p["champion"] and crew_by_id(p["champion"]) else ""),
+              discord.Color.from_rgb(242, 201, 76))
+    rounds = {}
+    for m in matches:
+        rounds.setdefault(m["round"], []).append(m)
+    for rnd, ms in sorted(rounds.items()):
+        teams_left = p["size"] // (2 ** (rnd - 1))
+        lines = []
+        for m in ms:
+            a, b = crew_by_id(m["crew_a"]), crew_by_id(m["crew_b"])
+            an = f"({m['seed_a']}) {crew_label(a) if a else '?'}"
+            bn = f"({m['seed_b']}) {crew_label(b) if b else '?'}"
+            w = q1("SELECT * FROM wars WHERE id=?", m["war_id"]) if m["war_id"] else None
+            if m["winner"]:
+                score = f"{w['score_a']}-{w['score_b']}" if w and w["score_a"] is not None else ""
+                an = f"**{an}** ✅" if m["winner"] == m["crew_a"] else f"~~{an}~~"
+                bn = f"**{bn}** ✅" if m["winner"] == m["crew_b"] else f"~~{bn}~~"
+                lines.append(f"{an} vs {bn} `{score}`")
+            else:
+                lines.append(f"{an} vs {bn}" + (f" • War #{m['war_id']}" if m["war_id"] else ""))
+        e.add_field(name=f"🏀 {round_name(teams_left)}", value="\n".join(lines)[:1024], inline=False)
+    e.timestamp = discord.utils.utcnow()
+    return e
+
+
+async def refresh_bracket(guild, p):
+    p = q1("SELECT * FROM playoffs WHERE id=?", p["id"])
+    ch = chan(guild, "events") or guild.get_channel(cfg(guild.id)["wars_ch"] or 0)
+    if not ch:
+        return
+    mid = sget(guild.id, f"bracket_{p['id']}")
+    e = bracket_embed(p)
+    try:
+        if mid:
+            msg = await ch.fetch_message(mid)
+            await msg.edit(embed=e)
+            return
+    except discord.HTTPException:
+        pass
+    try:
+        msg = await ch.send(embed=e)
+        sset(guild.id, f"bracket_{p['id']}", msg.id)
+    except discord.HTTPException:
+        pass
+
+
+playoffs = app_commands.Group(name="playoffs", description="Playoffs")
+
+
+@playoffs.command(name="start", description="Start playoffs from the current standings (staff only)")
+@app_commands.describe(teams="How many teams make it", format="Game format", division="Only use teams from this division",
+                       name="Name, like 'Season 1 Playoffs'")
+@app_commands.choices(teams=[app_commands.Choice(name=f"{n} teams", value=n) for n in (4, 8, 16)],
+                      format=[app_commands.Choice(name=f, value=f) for f in FORMATS])
+@app_commands.autocomplete(division=division_autocomplete)
+async def playoffs_start(interaction: discord.Interaction, teams: app_commands.Choice[int], format: app_commands.Choice[str],
+                         division: Optional[str] = None, name: Optional[app_commands.Range[str, 1, 60]] = None):
+    if not is_staff(interaction.user):
+        return await interaction.response.send_message("Staff only.", ephemeral=True)
+    g = interaction.guild
+    if q1("SELECT 1 FROM playoffs WHERE guild_id=? AND status='active'", g.id):
+        return await interaction.response.send_message("Playoffs are already running. Finish or `/playoffs cancel` them first.",
+                                                       ephemeral=True)
+    ranked = overall_ranking(g.id, division)
+    if len(ranked) < teams.value:
+        return await interaction.response.send_message(f"Only {len(ranked)} teams qualify, so you can't run {teams.value}. "
+                                                       f"Pick a smaller size.", ephemeral=True)
+    await interaction.response.defer(thinking=True)
+    season = cfg(g.id)["season"]
+    title = name or (f"Season {season} {division} Playoffs" if division else f"Season {season} Playoffs")
+    pid = run("INSERT INTO playoffs (guild_id, season, size, format, name, status, created_at) VALUES (?,?,?,?,?, 'active', ?)",
+              g.id, season, teams.value, format.value, title, now())
+    p = q1("SELECT * FROM playoffs WHERE id=?", pid)
+    seeds = {i + 1: r[0] for i, r in enumerate(ranked[:teams.value])}
+    order = seed_order(teams.value)
+    for slot in range(teams.value // 2):
+        sa_, sb_ = order[slot * 2], order[slot * 2 + 1]
+        mid = run("INSERT INTO playoff_matches (playoff_id, round, slot, crew_a, crew_b, seed_a, seed_b) VALUES (?,?,?,?,?,?,?)",
+                  pid, 1, slot, seeds[sa_]["id"], seeds[sb_]["id"], sa_, sb_)
+        await create_playoff_war(g, p, q1("SELECT * FROM playoff_matches WHERE id=?", mid), round_name(teams.value))
+    await refresh_bracket(g, p)
+    e = embed(f"🏆 {title} have started!",
+              "\n".join(f"**{s}.** {crew_label(c)}" for s, c in seeds.items())
+              + "\n\nEvery game is posted in the team-wars channel. Good luck! 🏀", discord.Color.from_rgb(242, 201, 76))
+    await post(g, "announcements", e)
+    await interaction.followup.send(embed=e)
+
+
+@playoffs.command(name="bracket", description="See the playoff bracket")
+async def playoffs_bracket(interaction: discord.Interaction):
+    p = q1("SELECT * FROM playoffs WHERE guild_id=? ORDER BY id DESC LIMIT 1", interaction.guild_id)
+    if not p:
+        return await interaction.response.send_message("There haven't been any playoffs yet.", ephemeral=True)
+    await interaction.response.send_message(embed=bracket_embed(p))
+
+
+@playoffs.command(name="cancel", description="Cancel the running playoffs (staff only)")
+async def playoffs_cancel(interaction: discord.Interaction):
+    if not is_staff(interaction.user):
+        return await interaction.response.send_message("Staff only.", ephemeral=True)
+    p = q1("SELECT * FROM playoffs WHERE guild_id=? AND status='active'", interaction.guild_id)
+    if not p:
+        return await interaction.response.send_message("No playoffs are running.", ephemeral=True)
+    run("UPDATE playoffs SET status='cancelled' WHERE id=?", p["id"])
+    run("UPDATE wars SET status='cancelled' WHERE status IN ('accepted','disputed') AND playoff_match IN "
+        "(SELECT id FROM playoff_matches WHERE playoff_id=?)", p["id"])
+    await interaction.response.send_message(embed=embed("🚫 Playoffs Cancelled", f"**{p['name']}** were cancelled.", COLOR_BAD))
+
+
+bot.tree.add_command(playoffs)
+
+
+async def after_war_final(guild: discord.Guild, war_id: int):
+    """Call whenever a war's result becomes final. Moves playoff brackets forward."""
+    w = q1("SELECT * FROM wars WHERE id=?", war_id)
+    if not w or not w["playoff_match"] or w["status"] != "confirmed":
+        return
+    m = q1("SELECT * FROM playoff_matches WHERE id=?", w["playoff_match"])
+    p = q1("SELECT * FROM playoffs WHERE id=?", m["playoff_id"]) if m else None
+    if not p or p["status"] != "active" or m["winner"]:
+        return
+    winner = w["crew_a"] if w["score_a"] > w["score_b"] else w["crew_b"]
+    run("UPDATE playoff_matches SET winner=? WHERE id=?", winner, m["id"])
+    ms = q("SELECT * FROM playoff_matches WHERE playoff_id=? AND round=? ORDER BY slot", p["id"], m["round"])
+    if all(x["winner"] for x in ms):
+        if len(ms) == 1:  # that was the final
+            run("UPDATE playoffs SET status='done', champion=? WHERE id=?", winner, p["id"])
+            champ = crew_by_id(winner)
+            e = embed(f"👑 {crew_label(champ)} are the {p['name']} CHAMPIONS! 👑",
+                      f"Congratulations to **{crew_label(champ)}**! 🏆🎉", discord.Color.from_rgb(242, 201, 76))
+            await post(guild, "announcements", e, content=f"<@&{champ['role_id']}>" if champ and champ["role_id"] else None)
+            await log(guild, "results_ch", e)
+        else:
+            next_round = m["round"] + 1
+            teams_left = p["size"] // (2 ** m["round"])
+            for i in range(0, len(ms), 2):
+                x, y = ms[i], ms[i + 1]
+                sa_ = x["seed_a"] if x["winner"] == x["crew_a"] else x["seed_b"]
+                sb_ = y["seed_a"] if y["winner"] == y["crew_a"] else y["seed_b"]
+                mid = run("INSERT INTO playoff_matches (playoff_id, round, slot, crew_a, crew_b, seed_a, seed_b) VALUES (?,?,?,?,?,?,?)",
+                          p["id"], next_round, i // 2, x["winner"], y["winner"], sa_, sb_)
+                await create_playoff_war(guild, p, q1("SELECT * FROM playoff_matches WHERE id=?", mid), round_name(teams_left))
+    await refresh_bracket(guild, p)
+
+
+# ==========================================================================
+#  WARNINGS
+# ==========================================================================
+
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS warnings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, reason TEXT,
+        mod_id INTEGER, created_at INTEGER, active INTEGER DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS xp (
+        guild_id INTEGER, user_id INTEGER, xp INTEGER DEFAULT 0, level INTEGER DEFAULT 0, last_at INTEGER DEFAULT 0,
+        PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE IF NOT EXISTS activity_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER, message_id INTEGER,
+        ends_at INTEGER, host_id INTEGER, ended INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS activity_responses (check_id INTEGER, user_id INTEGER, PRIMARY KEY (check_id, user_id));
+    """
+)
+db.commit()
+
+WARN_LIMIT = 3
+WARN_SUSPENSION = 3 * 86400  # 3 days
+
+
+def active_warnings(guild_id, user_id):
+    return q("SELECT * FROM warnings WHERE guild_id=? AND user_id=? AND active=1 ORDER BY created_at", guild_id, user_id)
+
+
+async def auto_suspend(guild: discord.Guild, member: discord.Member, seconds: int, reason: str):
+    ends = now() + seconds
+    run("UPDATE suspensions SET active=0 WHERE guild_id=? AND user_id=? AND active=1", guild.id, member.id)
+    sid = run("INSERT INTO suspensions (guild_id, user_id, reason, mod_id, created_at, ends_at) VALUES (?,?,?,?,?,?)",
+              guild.id, member.id, reason, bot.user.id, now(), ends)
+    run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", guild.id, member.id)
+    await set_suspended_role(guild, member.id, True)
+    e = embed(f"🚫 Suspension #{sid} (automatic)", f"**Player:** {member.mention}\n**Ends:** <t:{ends}:F> (<t:{ends}:R>)\n"
+                                                  f"**Reason:** {reason}", COLOR_BAD)
+    await post(guild, "suspensions", e)
+    await modlog(guild, e)
+    try:
+        await member.send(embed=embed(f"🚫 You were suspended in {guild.name}", f"**Ends:** <t:{ends}:R>\n**Reason:** {reason}",
+                                      COLOR_BAD))
+    except discord.HTTPException:
+        pass
+
+
+@bot.tree.command(name="warn", description="Warn a player (staff only). 3 warnings = automatic 3 day suspension")
+@app_commands.default_permissions(manage_messages=True)
+@staff_check()
+async def warn_cmd(interaction: discord.Interaction, player: discord.Member, reason: app_commands.Range[str, 3, 300]):
+    g = interaction.guild
+    if player.bot:
+        return await interaction.response.send_message("You can't warn a bot.", ephemeral=True)
+    wid = run("INSERT INTO warnings (guild_id, user_id, reason, mod_id, created_at) VALUES (?,?,?,?,?)",
+              g.id, player.id, reason, interaction.user.id, now())
+    count = len(active_warnings(g.id, player.id))
+    e = embed(f"⚠️ Warning {count}/{WARN_LIMIT}", f"**Player:** {player.mention}\n**Reason:** {reason}\n"
+                                                  f"**Warning ID:** `{wid}`\n**By:** {interaction.user.mention}", COLOR_BAD)
+    await interaction.response.send_message(embed=e)
+    await modlog(g, e)
+    try:
+        await player.send(embed=embed(f"⚠️ You were warned in {g.name} ({count}/{WARN_LIMIT})",
+                                      f"**Reason:** {reason}\n\nAt {WARN_LIMIT} warnings you're automatically suspended for 3 days.",
+                                      COLOR_BAD))
+    except discord.HTTPException:
+        pass
+    if count >= WARN_LIMIT:
+        run("UPDATE warnings SET active=0 WHERE guild_id=? AND user_id=? AND active=1", g.id, player.id)
+        await auto_suspend(g, player, WARN_SUSPENSION, f"Reached {WARN_LIMIT} warnings (latest: {reason})")
+        await interaction.followup.send(f"🚫 {player.mention} hit {WARN_LIMIT} warnings and was suspended for 3 days. "
+                                        f"Their warnings were reset.")
+
+
+@bot.tree.command(name="warnings", description="See a player's warnings")
+async def warnings_cmd(interaction: discord.Interaction, player: Optional[discord.Member] = None):
+    player = player or interaction.user
+    if player.id != interaction.user.id and not is_staff(interaction.user):
+        return await interaction.response.send_message("You can only see your own warnings.", ephemeral=True)
+    rows = active_warnings(interaction.guild_id, player.id)
+    lines = [f"`{r['id']}` <t:{r['created_at']}:d> — {r['reason'][:100]} (by <@{r['mod_id']}>)" for r in rows]
+    await interaction.response.send_message(embed=embed(f"⚠️ {player.display_name} — {len(rows)}/{WARN_LIMIT} warnings",
+                                                        "\n".join(lines) or "No warnings. 😇"), ephemeral=True)
+
+
+@bot.tree.command(name="unwarn", description="Remove a warning by its ID (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@staff_check()
+async def unwarn_cmd(interaction: discord.Interaction, warning_id: int):
+    r = q1("SELECT * FROM warnings WHERE id=? AND guild_id=? AND active=1", warning_id, interaction.guild_id)
+    if not r:
+        return await interaction.response.send_message("No active warning with that ID.", ephemeral=True)
+    run("UPDATE warnings SET active=0 WHERE id=?", warning_id)
+    e = embed("✅ Warning Removed", f"Warning `{warning_id}` removed from <@{r['user_id']}> by {interaction.user.mention}.",
+              COLOR_GOOD)
+    await interaction.response.send_message(embed=e)
+    await modlog(interaction.guild, e)
+
+
+# ==========================================================================
+#  LEVELS
+# ==========================================================================
+
+LEVEL_ROLES = (5, 10, 20, 30, 50)
+
+
+def xp_needed(level):
+    """XP to go from this level to the next."""
+    return 5 * level * level + 50 * level + 100
+
+
+def level_from_xp(total):
+    level = 0
+    while total >= xp_needed(level):
+        total -= xp_needed(level)
+        level += 1
+    return level, total
+
+
+async def give_level_roles(member: discord.Member, level: int):
+    earned = [n for n in LEVEL_ROLES if level >= n]
+    if not earned:
+        return
+    top = max(earned)
+    guild = member.guild
+    for n in LEVEL_ROLES:
+        role = discord.utils.get(guild.roles, name=f"🏅 Level {n}")
+        if n == top:
+            if not role:
+                try:
+                    role = await guild.create_role(name=f"🏅 Level {n}", color=discord.Color.from_rgb(255, 212, 59),
+                                                   reason="Level role")
+                except discord.HTTPException:
+                    continue
+            if role not in member.roles:
+                try:
+                    await member.add_roles(role, reason=f"Reached level {level}")
+                except discord.HTTPException:
+                    pass
+        elif role and role in member.roles:
+            try:
+                await member.remove_roles(role, reason="Moved up a level role")
+            except discord.HTTPException:
+                pass
+
+
+@bot.listen("on_message")
+async def xp_on_message(message: discord.Message):
+    if message.author.bot or not message.guild:
+        return
+    g, u = message.guild.id, message.author.id
+    row = q1("SELECT * FROM xp WHERE guild_id=? AND user_id=?", g, u)
+    if row and now() - row["last_at"] < 60:  # one reward per minute, so spam doesn't help
+        return
+    total = (row["xp"] if row else 0) + random.randint(15, 25)
+    old_level = row["level"] if row else 0
+    level, _ = level_from_xp(total)
+    run("INSERT OR REPLACE INTO xp (guild_id, user_id, xp, level, last_at) VALUES (?,?,?,?,?)", g, u, total, level, now())
+    if level > old_level:
+        try:
+            await message.channel.send(embed=embed("⬆️ Level Up!", f"{message.author.mention} reached **Level {level}**! 🎉",
+                                                   discord.Color.from_rgb(255, 212, 59)), delete_after=30)
+        except discord.HTTPException:
+            pass
+        await give_level_roles(message.author, level)
+
+
+@bot.tree.command(name="rank", description="See your level and XP")
+async def rank_cmd(interaction: discord.Interaction, member: Optional[discord.Member] = None):
+    member = member or interaction.user
+    row = q1("SELECT * FROM xp WHERE guild_id=? AND user_id=?", interaction.guild_id, member.id)
+    total = row["xp"] if row else 0
+    level, into = level_from_xp(total)
+    need = xp_needed(level)
+    place = q1("SELECT COUNT(*) AS n FROM xp WHERE guild_id=? AND xp > ?", interaction.guild_id, total)["n"] + 1
+    filled = int(10 * into / need)
+    e = embed(f"🏅 {member.display_name}", f"**Level {level}** • Rank **#{place}**\n"
+                                           f"{'🟨' * filled}{'⬛' * (10 - filled)} {into}/{need} XP\nTotal XP: {total}",
+              discord.Color.from_rgb(255, 212, 59))
+    e.set_thumbnail(url=member.display_avatar.url)
+    await interaction.response.send_message(embed=e)
+
+
+@bot.tree.command(name="levels", description="Top 10 most active members")
+async def levels_cmd(interaction: discord.Interaction):
+    rows = q("SELECT * FROM xp WHERE guild_id=? ORDER BY xp DESC LIMIT 10", interaction.guild_id)
+    lines = [f"{['🥇', '🥈', '🥉'][i] if i < 3 else f'`{i + 1}.`'} <@{r['user_id']}> — Level **{r['level']}** ({r['xp']} XP)"
+             for i, r in enumerate(rows)]
+    await interaction.response.send_message(embed=embed("🏅 Level Leaderboard", "\n".join(lines) or "Nobody has XP yet.",
+                                                        discord.Color.from_rgb(255, 212, 59)))
+
+
+# ==========================================================================
+#  ACTIVITY CHECKS
+# ==========================================================================
+
+@bot.tree.command(name="activitycheck", description="Start an activity check for everyone on a team (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.choices(length=[app_commands.Choice(name=f"{h} hours", value=h) for h in (12, 24, 48, 72)])
+@staff_check()
+async def activitycheck_cmd(interaction: discord.Interaction, length: app_commands.Choice[int]):
+    g = interaction.guild
+    ch = chan(g, "announcements") or interaction.channel
+    ends = now() + length.value * 3600
+    cid = run("INSERT INTO activity_checks (guild_id, channel_id, ends_at, host_id) VALUES (?,?,?,?)",
+              g.id, ch.id, ends, interaction.user.id)
+    e = embed("📋 Activity Check", f"Everyone on a team, click **✅ I'm Active** before <t:{ends}:R>.\n\n"
+                                  f"Team Owners get a list of anyone who doesn't respond.\n\n**Responses:** 0",
+              discord.Color.from_rgb(77, 163, 255))
+    player_role = cfg(g.id)["player_role"]
+    msg = await ch.send(content=f"<@&{player_role}>" if player_role else None, embed=e,
+                        view=buttons(("✅ I'm Active", f"cw:act:in:{cid}", discord.ButtonStyle.success)))
+    run("UPDATE activity_checks SET message_id=? WHERE id=?", msg.id, cid)
+    await interaction.response.send_message(f"Activity check posted in {ch.mention}.", ephemeral=True)
+
+
+async def on_activity(interaction: discord.Interaction, parts):
+    c = q1("SELECT * FROM activity_checks WHERE id=?", int(parts[3]))
+    if not c or c["ended"]:
+        return await deny(interaction, "This activity check is over.")
+    run("INSERT OR IGNORE INTO activity_responses VALUES (?,?)", c["id"], interaction.user.id)
+    n = q1("SELECT COUNT(*) AS n FROM activity_responses WHERE check_id=?", c["id"])["n"]
+    e = interaction.message.embeds[0] if interaction.message.embeds else embed("📋 Activity Check")
+    e.description = (e.description or "").rsplit("**Responses:**", 1)[0] + f"**Responses:** {n}"
+    await interaction.response.edit_message(embed=e)
+    await interaction.followup.send("✅ Marked as active!", ephemeral=True)
+
+
+async def end_activity_check(c):
+    run("UPDATE activity_checks SET ended=1 WHERE id=?", c["id"])
+    guild = bot.get_guild(c["guild_id"])
+    if not guild:
+        return
+    answered = {r["user_id"] for r in q("SELECT user_id FROM activity_responses WHERE check_id=?", c["id"])}
+    report = []
+    for crew in q("SELECT * FROM crews WHERE guild_id=? ORDER BY name", guild.id):
+        missing = [p["user_id"] for p in roster(crew["id"]) if p["user_id"] not in answered]
+        if not missing:
+            continue
+        report.append(f"**{crew_label(crew)}**: " + " ".join(f"<@{u}>" for u in missing))
+        owner = next((p["user_id"] for p in roster(crew["id"]) if p["rank"] == "captain"), None)
+        member = guild.get_member(owner) if owner else None
+        if member:
+            try:
+                await member.send(embed=embed(f"📋 Activity check results for {crew_label(crew)}",
+                                              "These players didn't respond:\n" + " ".join(f"<@{u}>" for u in missing)))
+            except discord.HTTPException:
+                pass
+    e = embed("📋 Activity Check Results", f"**Responded:** {len(answered)}\n\n"
+              + ("**Didn't respond:**\n" + "\n".join(report) if report else "Everyone on a team responded! 🎉"))
+    await modlog(guild, e)
+    ch = guild.get_channel(c["channel_id"])
+    if ch:
+        try:
+            msg = await ch.fetch_message(c["message_id"])
+            await msg.edit(embed=embed("📋 Activity Check (ended)", f"**Responses:** {len(answered)}", discord.Color.dark_grey()),
+                           view=None)
+        except discord.HTTPException:
+            pass
+
+
+# ==========================================================================
+#  PLAYER CARDS (replaces the old /stats)
+# ==========================================================================
+
+async def roblox_headshot(roblox_id):
+    url = f"https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds={roblox_id}&size=150x150&format=Png"
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6)) as http:
+            async with http.get(url) as r:
+                data = (await r.json()).get("data", [])
+                return data[0].get("imageUrl") if data else None
+    except Exception:
+        return None
+
+
+async def player_card(interaction: discord.Interaction, player: discord.Member):
+    await interaction.response.defer(thinking=True)
+    g = interaction.guild_id
+    season = cfg(g)["season"]
+    w, l = player_record(g, player.id, season)
+    cw_ = cl_ = 0
+    for s_ in range(1, season + 1):
+        a_, b_ = player_record(g, player.id, s_)
+        cw_, cl_ = cw_ + a_, cl_ + b_
+    m = membership(g, player.id)
+    c = crew_by_id(m["crew_id"]) if m else None
+    rb = q1("SELECT * FROM roblox_links WHERE guild_id=? AND user_id=?", g, player.id)
+    xprow = q1("SELECT * FROM xp WHERE guild_id=? AND user_id=?", g, player.id)
+    level = level_from_xp(xprow["xp"])[0] if xprow else 0
+    color = discord.Color(TEAM_COLORS["Orange"])
+    if c and c["role_id"]:
+        role = interaction.guild.get_role(c["role_id"])
+        if role and role.color.value:
+            color = role.color
+    pct = f"{round(100 * w / (w + l))}%" if w + l else "—"
+    cpct = f"{round(100 * cw_ / (cw_ + cl_))}%" if cw_ + cl_ else "—"
+    status = "🚫 Suspended" if is_suspended(g, player.id) else ("🆓 Free Agent" if not m else "✅ Active")
+    e = discord.Embed(title=f"🏀 {player.display_name}", color=color,
+                      description=(f"🎮 Roblox: [**{rb['username']}**](https://www.roblox.com/users/{rb['roblox_id']}/profile)\n"
+                                   if rb else "🎮 Roblox: *not verified*\n") + f"Status: {status}")
+    e.add_field(name="Team", value=f"{crew_label(c)}\n{RANK_ICON.get(m['rank'], '•')} {RANK_NAME.get(m['rank'], 'Player')}"
+                if c else "Free Agent")
+    e.add_field(name=f"Season {season}", value=f"**{w}-{l}**\nWin %: {pct}")
+    e.add_field(name="Career", value=f"**{cw_}-{cl_}**\nWin %: {cpct}")
+    e.add_field(name="Games Played", value=str(cw_ + cl_))
+    e.add_field(name="Level", value=f"🏅 {level}")
+    e.add_field(name="Warnings", value=f"{len(active_warnings(g, player.id))}/{WARN_LIMIT}")
+    thumb = await roblox_headshot(rb["roblox_id"]) if rb else None
+    e.set_thumbnail(url=thumb or player.display_avatar.url)
+    e.set_footer(text="PBL Player Card")
+    await interaction.followup.send(embed=e)
+
+
+@bot.tree.command(name="card", description="Show a player card")
+async def card_cmd(interaction: discord.Interaction, player: Optional[discord.Member] = None):
+    await player_card(interaction, player or interaction.user)
+
+
+# ==========================================================================
+#  STAFF DASHBOARD
+# ==========================================================================
+
+@admin.command(name="overview", description="Staff dashboard: everything that needs attention")
+async def admin_overview(interaction: discord.Interaction):
+    if not await staff_only(interaction):
+        return
+    g = interaction.guild
+    gid = g.id
+    tickets = q("SELECT * FROM tickets WHERE guild_id=? AND status='open' ORDER BY id", gid)
+    disputes = q("SELECT * FROM wars WHERE guild_id=? AND status='disputed'", gid)
+    pending = q("SELECT * FROM wars WHERE guild_id=? AND status='accepted'", gid)
+    susp = q("SELECT * FROM suspensions WHERE guild_id=? AND active=1 AND (ends_at IS NULL OR ends_at > ?)", gid, now())
+    struck = [c for c in q("SELECT * FROM crews WHERE guild_id=?", gid) if len(active_strikes(c["id"])) >= 3]
+    warned = q("SELECT user_id, COUNT(*) AS n FROM warnings WHERE guild_id=? AND active=1 GROUP BY user_id HAVING n >= 2", gid)
+    p = q1("SELECT * FROM playoffs WHERE guild_id=? AND status='active'", gid)
+    teams = q1("SELECT COUNT(*) AS n FROM crews WHERE guild_id=?", gid)["n"]
+    fas = q1("SELECT COUNT(*) AS n FROM free_agents WHERE guild_id=?", gid)["n"]
+
+    e = embed("🛡️ Staff Dashboard", f"Season **{cfg(gid)['season']}** • **{teams}** teams • **{fas}** free agents\n"
+                                   f"Rosters: {'🔒 **Locked**' if roster_locked(gid) else '🔓 Open'} • "
+                                   f"Cooldown: {cooldown_hours(gid)}h • Auto void: {void_hours(gid)}h")
+    e.add_field(name=f"🎫 Open tickets ({len(tickets)})",
+                value="\n".join(f"<#{t['channel_id']}> {TICKET_KINDS.get(t['kind'], ('', t['kind']))[1]}"
+                                + (" 🙋" if t["claimed_by"] else " **unclaimed**") for t in tickets[:10]) or "None 🎉",
+                inline=False)
+    e.add_field(name=f"⚖️ Disputed wars ({len(disputes)})",
+                value="\n".join(f"War #{w['id']}: {w['score_a']}-{w['score_b']} → `/admin setresult`" for w in disputes[:8]) or "None",
+                inline=False)
+    e.add_field(name=f"⏳ Waiting for a score ({len(pending)})",
+                value="\n".join(f"War #{w['id']}" + (f" • voids <t:{w['accepted_at'] + void_hours(gid) * 3600}:R>"
+                                                     if w["accepted_at"] and void_hours(gid) and (w["kind"] or "") != "playoff" else "")
+                                for w in pending[:8]) or "None", inline=False)
+    e.add_field(name=f"🚫 Suspended ({len(susp)})", value=" ".join(f"<@{s['user_id']}>" for s in susp[:20]) or "None")
+    e.add_field(name=f"⚠️ Teams at 3+ strikes ({len(struck)})", value="\n".join(crew_label(c) for c in struck) or "None")
+    e.add_field(name=f"📣 2+ warnings ({len(warned)})", value=" ".join(f"<@{r['user_id']}>" for r in warned[:20]) or "None")
+    e.add_field(name="🏆 Playoffs", value=f"{p['name']} in progress" if p else "Not running", inline=False)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+async def background_extra():
+    await auto_void_tick()
+    for c in q("SELECT * FROM activity_checks WHERE ended=0 AND ends_at <= ?", now()):
+        await end_activity_check(c)
+
+
 # ------------------------------ Background --------------------------------
 
 @tasks.loop(seconds=60)
@@ -2180,6 +2973,7 @@ async def background():
     # giveaways that ended
     for gw in q("SELECT * FROM giveaways WHERE ended=0 AND ends_at <= ?", now()):
         await end_giveaway(gw)
+    await background_extra()
 
 
 @background.before_loop
@@ -2201,7 +2995,8 @@ async def on_interaction(interaction: discord.Interaction):
     try:
         handler = {"offer": on_offer, "war": on_war, "trade": on_trade,
                    "played": on_played, "disband": on_disband, "gw": on_giveaway,
-                   "ticket": on_ticket, "panel": on_panel, "verify": on_verify}[parts[1]]
+                   "ticket": on_ticket, "panel": on_panel, "verify": on_verify,
+                   "act": on_activity}[parts[1]]
         await handler(interaction, parts)
     except Exception as ex:  # keep the bot alive and tell the user
         print("Interaction error:", ex)
@@ -2239,6 +3034,9 @@ async def on_offer(interaction, parts):
         return await deny(interaction, "You're already on a team.")
     if is_suspended(g.id, interaction.user.id):
         return await deny(interaction, "You're suspended, so you can't join a team right now.")
+    blocked = move_block(g.id, interaction.user.id)
+    if blocked:
+        return await deny(interaction, blocked)
     if len(roster(c["id"])) >= cfg(g.id)["roster_limit"]:
         return await deny(interaction, "That team's roster is full now.")
     run("UPDATE offers SET status='accepted' WHERE id=?", o["id"])
@@ -2280,9 +3078,12 @@ async def on_war(interaction, parts):
         if action == "decline":
             run("UPDATE wars SET status='declined' WHERE id=?", w["id"])
             return await close(interaction, embed("❌ Challenge Declined", war_title(w), COLOR_BAD))
-        run("UPDATE wars SET status='accepted' WHERE id=?", w["id"])
+        run("UPDATE wars SET status='accepted', accepted_at=? WHERE id=?", int(time.time()), w["id"])
+        vh = void_hours(g.id)
         e = embed("✅ War Scheduled", f"**{war_title(w)}**\n🕒 {w['scheduled']}\n\nAfter the game, a team leader runs "
-                                     f"`/war report war_id:{w['id']}`.", COLOR_GOOD)
+                                     f"`/war report war_id:{w['id']}`."
+                                     + (f"\n⚪ If nobody reports by <t:{int(time.time()) + vh * 3600}:f>, it's voided." if vh else ""),
+                  COLOR_GOOD)
         await close(interaction, e)
         return await log(g, "wars_ch", e)
 
@@ -2316,6 +3117,7 @@ async def on_war(interaction, parts):
                                     f"Winner: **{crew_label(winner)}**", COLOR_GOOD)
         await close(interaction, e)
         await log(g, "results_ch", e)
+        await after_war_final(g, w["id"])
 
 
 async def on_played(interaction, parts):
@@ -2363,6 +3165,8 @@ async def on_trade(interaction, parts):
     mine = leader_crew(interaction.user)
     if not mine or mine["id"] != t["crew_b"]:
         return await deny(interaction, "Only the other team's leaders can answer.")
+    if choice != "no" and move_block(t["guild_id"]):
+        return await deny(interaction, move_block(t["guild_id"]))
     if choice == "no":
         run("UPDATE trades SET status='declined' WHERE id=?", t["id"])
         return await close(interaction, embed("Trade Declined", "", COLOR_BAD))
