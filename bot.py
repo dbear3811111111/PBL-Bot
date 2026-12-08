@@ -78,7 +78,8 @@ db.executescript(
     """
 )
 db.commit()
-for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role", "verified_role", "suspended_role"):
+for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role", "verified_role", "suspended_role",
+            "unverified_role"):
     try:
         db.execute(f"ALTER TABLE config ADD COLUMN {col} INTEGER")
     except sqlite3.OperationalError:
@@ -87,6 +88,7 @@ for _sql in ("ALTER TABLE crews ADD COLUMN division TEXT",
              "ALTER TABLE suspensions ADD COLUMN length TEXT",
              "ALTER TABLE suspensions ADD COLUMN offense TEXT",
              "ALTER TABLE suspensions ADD COLUMN price REAL",
+             "ALTER TABLE suspensions ADD COLUMN cleared INTEGER DEFAULT 0",
              "ALTER TABLE wars ADD COLUMN kind TEXT DEFAULT 'regular'",
              "ALTER TABLE wars ADD COLUMN accepted_at INTEGER",
              "ALTER TABLE wars ADD COLUMN playoff_match INTEGER"):
@@ -208,7 +210,7 @@ COMMAND_LEVEL = {
     "admin setresult": 2, "admin void": 2, "admin forcesign": 2, "admin removeplayer": 2,
     "admin fa join": 2, "admin fa remove": 2,
     # Higher Staff: everything except admin commands
-    "suspend": 3, "unsuspend": 3, "admin deleteteam": 3, "admin rosterlock": 3,
+    "suspend": 3, "unsuspend": 3, "clearoffenses": 3, "admin deleteteam": 3, "admin rosterlock": 3,
     "playoffs start": 3, "playoffs cancel": 3,
     # Admin
     "purge": 4,  # every /setup command is admin too (see GatedGroup)
@@ -542,6 +544,7 @@ ROLES = [  # (config key, name, colour)
     ("fa_role", "🆓 Free Agent", discord.Color.from_rgb(170, 170, 170)),
     ("verified_role", "✅ Verified", discord.Color.from_rgb(61, 220, 132)),
     ("suspended_role", "🚫 Suspended", discord.Color.from_rgb(60, 60, 60)),
+    ("unverified_role", "❓ Unverified", discord.Color.from_rgb(120, 120, 120)),
 ]
 KEY_BY_NAME = {
     "👋・welcome": "welcome", "📜・rules": "rules", "✅・verification": "verification",
@@ -784,6 +787,36 @@ async def setup_roles(interaction: discord.Interaction, action: app_commands.Cho
     e = roles_overview(g)
     e.description = msg + "\n\n" + e.description
     await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@setup.command(name="unverified", description="Give ❓ Unverified to everyone who hasn't verified, and remove it from those who have")
+async def setup_unverified(interaction: discord.Interaction):
+    g = interaction.guild
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        role = await unverified_role(g, create=True)
+    except discord.HTTPException:
+        return await interaction.followup.send("I couldn't make the ❓ Unverified role. Give me Manage Roles.", ephemeral=True)
+    if not cfg(g.id)["verified_role"]:
+        return await interaction.followup.send("Verification isn't set up yet. Run `/setup verification` first.", ephemeral=True)
+    added = removed = failed = 0
+    for m in g.members:
+        if m.bot:
+            continue
+        try:
+            if not is_verified(m) and role not in m.roles:
+                await m.add_roles(role, reason="Not verified")
+                added += 1
+            elif is_verified(m) and role in m.roles:
+                await m.remove_roles(role, reason="Already verified")
+                removed += 1
+        except discord.HTTPException:
+            failed += 1
+    await interaction.followup.send(
+        f"❓ Gave **Unverified** to **{added}** people and removed it from **{removed}** who are verified."
+        + (f"\n⚠️ Couldn't change **{failed}**. Move my role above theirs." if failed else "")
+        + "\n\nFrom now on, new members get it when they join and lose it when they verify.", ephemeral=True)
+
 
 bot.tree.add_command(setup)
 
@@ -1549,10 +1582,44 @@ def tier_price(guild_id, offense, tier):
 
 
 def offense_count(guild_id, user_id, offense=None):
+    """Offenses that still count (cleared ones don't)."""
     if offense:
-        return q1("SELECT COUNT(*) AS n FROM suspensions WHERE guild_id=? AND user_id=? AND offense=?",
+        return q1("SELECT COUNT(*) AS n FROM suspensions WHERE guild_id=? AND user_id=? AND offense=? AND COALESCE(cleared,0)=0",
                   guild_id, user_id, offense)["n"]
-    return q1("SELECT COUNT(*) AS n FROM suspensions WHERE guild_id=? AND user_id=?", guild_id, user_id)["n"]
+    return q1("SELECT COUNT(*) AS n FROM suspensions WHERE guild_id=? AND user_id=? AND COALESCE(cleared,0)=0",
+              guild_id, user_id)["n"]
+
+
+CLEAR_DEFAULTS = {1: 5, 2: 10, 3: 15, 4: 20, "all": 20}
+
+
+def clear_price(guild_id, n) -> float:
+    custom = sget_text(guild_id, f"clear_{n}")
+    return float(custom) if custom else float(CLEAR_DEFAULTS[n])
+
+
+def clear_offenses(guild_id, user_id, n) -> int:
+    """Clears the oldest n offenses (or all of them). Returns how many were cleared."""
+    rows = q("SELECT id FROM suspensions WHERE guild_id=? AND user_id=? AND COALESCE(cleared,0)=0 ORDER BY created_at",
+             guild_id, user_id)
+    pick = rows if n == "all" else rows[:int(n)]
+    for r in pick:
+        run("UPDATE suspensions SET cleared=1 WHERE id=?", r["id"])
+    return len(pick)
+
+
+@bot.tree.command(name="clearoffenses", description="Clear someone's offenses (Higher Staff+)")
+@app_commands.describe(player="Whose offenses", amount="How many to clear (oldest first)")
+@app_commands.choices(amount=[app_commands.Choice(name=f"{n} offense{'s' if n > 1 else ''}", value=str(n)) for n in (1, 2, 3, 4)]
+                      + [app_commands.Choice(name="All offenses", value="all")])
+async def clearoffenses_cmd(interaction: discord.Interaction, player: discord.Member, amount: app_commands.Choice[str]):
+    n = "all" if amount.value == "all" else int(amount.value)
+    done = clear_offenses(interaction.guild_id, player.id, n)
+    e = embed("🧹 Offenses Cleared", f"Cleared **{done}** offense{'s' if done != 1 else ''} for {player.mention}.\n"
+                                    f"They now have **{offense_count(interaction.guild_id, player.id)}/{OFFENSE_LIMIT}**.\n"
+                                    f"By {interaction.user.mention}", COLOR_GOOD)
+    await interaction.response.send_message(embed=e)
+    await modlog(interaction.guild, e)
 
 
 async def apply_suspension(guild: discord.Guild, member: discord.Member, offense: str, tier: Optional[str],
@@ -1649,9 +1716,10 @@ async def offenses_cmd(interaction: discord.Interaction, player: Optional[discor
     rows = q("SELECT * FROM suspensions WHERE guild_id=? AND user_id=? ORDER BY created_at", interaction.guild_id, player.id)
     lines = [f"**{i}.** <t:{r['created_at']}:d> {offense_label(r['offense'])} → **{susp_length(r)}**"
              + (" 🔴 active" if r["active"] and (r["ends_at"] is None or r["ends_at"] > now()) else "")
+             + (" 🧹 *cleared*" if r["cleared"] else "")
              for i, r in enumerate(rows, 1)]
     await interaction.response.send_message(embed=embed(
-        f"📕 {player.display_name}: {len(rows)}/{OFFENSE_LIMIT} offenses",
+        f"📕 {player.display_name}: {offense_count(interaction.guild_id, player.id)}/{OFFENSE_LIMIT} offenses",
         ("\n".join(lines) or "No offenses. Clean record! 😇") + f"\n\n*{OFFENSE_LIMIT} offenses = automatic ban.*",
         COLOR_BAD if rows else COLOR_GOOD), ephemeral=True)
 
@@ -2076,6 +2144,9 @@ class VerifyModal(discord.ui.Modal, title="✅ Verify with Roblox"):
             g.id, member.id, acct["id"], acct["name"], acct.get("displayName") or acct["name"], now())
         try:
             await member.add_roles(role, reason=f"Verified as Roblox {acct['name']}")
+            unv = await unverified_role(g)
+            if unv and unv in member.roles:
+                await member.remove_roles(unv, reason="Verified")
         except discord.HTTPException:
             return await interaction.followup.send("I couldn't give you the role. Ask staff to move my role higher.",
                                                    ephemeral=True)
@@ -2208,8 +2279,31 @@ async def setup_unlock(interaction: discord.Interaction):
     await interaction.followup.send("🔓 Unlocked. Everyone can see the normal channels again.", ephemeral=True)
 
 
+async def unverified_role(guild: discord.Guild, create=False):
+    rid = cfg(guild.id)["unverified_role"]
+    role = guild.get_role(rid) if rid else discord.utils.get(guild.roles, name="❓ Unverified")
+    if not role and create:
+        role = await guild.create_role(name="❓ Unverified", color=discord.Color.from_rgb(120, 120, 120),
+                                       reason="Unverified members")
+    if role:
+        run("UPDATE config SET unverified_role=? WHERE guild_id=?", role.id, guild.id)
+    return role
+
+
+def is_verified(member: discord.Member) -> bool:
+    rid = cfg(member.guild.id)["verified_role"]
+    return bool(rid and any(r.id == rid for r in member.roles))
+
+
 @bot.event
 async def on_member_join(member: discord.Member):
+    if not member.bot and not is_verified(member):
+        role = await unverified_role(member.guild)
+        if role:
+            try:
+                await member.add_roles(role, reason="Joined and hasn't verified yet")
+            except discord.HTTPException:
+                pass
     ch = chan(member.guild, "welcome")
     if not ch:
         return
@@ -2299,14 +2393,16 @@ TICKET_KINDS = {
     "team":    ("🏗️", "Team Request"),
     "bail":    ("💸", "Suspension Appeal"),
     "bailpay": ("💵", "Bail Payment"),
+    "clearoff": ("🧹", "Clear Offenses Payment"),
 }
 
 
 class TicketModal(discord.ui.Modal):
-    def __init__(self, kind: str):
+    def __init__(self, kind: str, extra: Optional[dict] = None):
         emoji, label = TICKET_KINDS[kind]
         super().__init__(title=f"{emoji} {label}"[:45])
         self.kind = kind
+        self.extra = extra or {}
         self.fields = {}
         spec = {
             "help": [("details", "What do you need help with?", True)],
@@ -2319,6 +2415,9 @@ class TicketModal(discord.ui.Modal):
                      ("color", "Team color (like Orange, Navy, or #FF7A1A)", False),
                      ("details", "Anything else staff should know?", True)],
             "bail": [("details", "Why should your suspension be lifted?", True)],
+            "clearoff": [("cashapp", "Your Cash App $cashtag or name", False),
+                         ("amount", "How much did you send?", False),
+                         ("details", "Anything else? (paste a payment screenshot link)", True)],
             "bailpay": [("cashapp", "Your Cash App $cashtag or name", False),
                         ("amount", "How much did you send?", False),
                         ("details", "Anything else? (paste a payment screenshot link)", True)],
@@ -2327,12 +2426,13 @@ class TicketModal(discord.ui.Modal):
             item = discord.ui.TextInput(label=label[:45], style=discord.TextStyle.paragraph if long else discord.TextStyle.short,
                                         max_length=1000 if long else 50,
                                         required=not ((kind == "team" and key in ("tag", "details"))
-                                                      or (kind == "bailpay" and key == "details")))
+                                                      or (kind in ("bailpay", "clearoff") and key == "details")))
             self.fields[key] = item
             self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction):
         data = {k: v.value for k, v in self.fields.items()}
+        data.update(self.extra)
         await open_ticket(interaction, self.kind, data)
 
 
@@ -2370,7 +2470,7 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
                                      reason="Ticket opened")
     run("UPDATE tickets SET channel_id=? WHERE id=?", ch.id, tid)
     pretty = {"details": "Details", "who": "Reported player", "war": "War #", "name": "Team name", "tag": "Tag", "color": "Color",
-              "cashapp": "Cash App", "amount": "Amount sent"}
+              "cashapp": "Cash App", "amount": "Amount sent", "clear": "Offenses to clear"}
     e = embed(f"{emoji} {label} — Ticket #{tid}", f"Opened by {user.mention}\nStaff will be with you soon.")
     for k, v in data.items():
         if v:
@@ -2389,6 +2489,12 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
         items.append(("✅ Approve Team", f"cw:ticket:approve:{tid}", discord.ButtonStyle.success))
     if kind in ("bail", "bailpay"):
         items.append(("🔓 Lift Suspension", f"cw:ticket:unsuspend:{tid}", discord.ButtonStyle.success))
+    if kind == "clearoff":
+        n = data.get("clear", "all")
+        e.add_field(name="Offenses", value=f"Has **{offense_count(g.id, user.id)}/{OFFENSE_LIMIT}** • Wants to clear **{n}** "
+                                           f"for **${clear_price(g.id, 'all' if n == 'all' else int(n)):.2f}**", inline=False)
+        e.add_field(name="Staff", value=f"Check **{cashtag(g.id)}** for the payment, then click Clear Offenses.", inline=False)
+        items.append(("🧹 Clear Offenses", f"cw:ticket:clearoff:{tid}", discord.ButtonStyle.success))
     items.append(("🔒 Close", f"cw:ticket:close:{tid}", discord.ButtonStyle.danger))
     await ch.send(content=f"{user.mention} {staff_role_mention(g)}", embed=e, view=buttons(*items),
                   allowed_mentions=discord.AllowedMentions(users=True, roles=True))
@@ -2400,6 +2506,23 @@ async def on_panel(interaction: discord.Interaction, parts):
     kind = parts[2]
     if kind in ("bail", "bailinfo", "bailpay") and not is_suspended(interaction.guild_id, interaction.user.id):
         return await deny(interaction, "You're not suspended, so there's nothing to appeal or pay 🙂")
+    if kind == "clearinfo":
+        have = offense_count(interaction.guild_id, interaction.user.id)
+        if not have:
+            return await deny(interaction, "You don't have any offenses to clear 😇")
+        tag = cashtag(interaction.guild_id)
+        opts = [n for n in (1, 2, 3, 4) if n < have] + ["all"]
+        lines = "\n".join(f"• Clear **{'all ' + str(have) if n == 'all' else n}** offense{'s' if n == 'all' or n > 1 else ''}: "
+                           f"**${clear_price(interaction.guild_id, n):.2f}**" for n in opts)
+        e = embed("🧹 Clear Your Offenses", f"You have **{have}/{OFFENSE_LIMIT}** offenses. Clearing them means future "
+                                           f"punishments start lower and you're further from a ban.\n\n{lines}\n\n"
+                                           f"**1.** Send the amount to **{tag}** on Cash App with your Discord name "
+                                           f"**{interaction.user.name}** in the note\n**2.** Click the option you paid for below",
+                  discord.Color.from_rgb(0, 214, 50))
+        return await interaction.response.send_message(embed=e, ephemeral=True, view=buttons(*[
+            (f"Paid for {'all' if n == 'all' else n}", f"cw:panel:clearpay:{n}", discord.ButtonStyle.success) for n in opts]))
+    if kind == "clearpay":
+        return await interaction.response.send_modal(TicketModal("clearoff", {"clear": parts[3]}))
     if kind == "bailinfo":
         s = is_suspended(interaction.guild_id, interaction.user.id)
         length = f"{offense_label(s['offense'])} → {susp_length(s)}"
@@ -2446,6 +2569,17 @@ async def on_ticket(interaction: discord.Interaction, parts):
         if isinstance(result, str):
             return await deny(interaction, result)
         return await interaction.response.send_message(embed=result)
+
+    if action == "clearoff":
+        if not has_level(interaction.user, 3):
+            return await deny(interaction, "You need ⚔️ Higher Staff or higher to clear offenses.")
+        n = json.loads(t["data"] or "{}").get("clear", "all")
+        done = clear_offenses(g.id, t["user_id"], "all" if n == "all" else int(n))
+        e = embed("🧹 Offenses Cleared", f"Cleared **{done}** offense{'s' if done != 1 else ''} for <@{t['user_id']}> "
+                                        f"(ticket #{tid}). They now have **{offense_count(g.id, t['user_id'])}/{OFFENSE_LIMIT}**.\n"
+                                        f"By {interaction.user.mention}", COLOR_GOOD)
+        await modlog(g, e)
+        return await interaction.response.send_message(embed=e)
 
     if action == "unsuspend":
         if not has_level(interaction.user, 3):
@@ -2513,9 +2647,13 @@ def panel_specs(guild):
             embed("💸 Bail & Appeals",
                   "Suspended? You have two ways out early:\n\n"
                   "💵 **Pay Bail**: pay the bail for your suspension length on Cash App and staff lift it.\n"
-                  "💸 **Appeal**: think it was unfair? Tell staff why.\n\n"
+                  "💸 **Appeal**: think it was unfair? Tell staff why.\n"
+                  "🧹 **Clear Offenses**: wipe offenses off your record so you're further from a ban.\n\n"
+                  "__Clear offenses__\n" + " • ".join(f"{n} for ${clear_price(guild.id, n):g}" for n in (1, 2, 3, 4))
+                  + f" • all for ${clear_price(guild.id, 'all'):g}\n\n"
                   "__Bail prices__\n" + bail_price_list(guild.id)),
             buttons(("💵 Pay Bail", "cw:panel:bailinfo", discord.ButtonStyle.success),
+                    ("🧹 Clear Offenses", "cw:panel:clearinfo", discord.ButtonStyle.secondary),
                     ("💸 Appeal My Suspension", "cw:panel:bail", discord.ButtonStyle.primary))),
         "suspension_rules": (
             embed("📕 Suspension Rules",
