@@ -3859,6 +3859,115 @@ async def on_reverify(interaction: discord.Interaction, parts):
                                       "(`/setup verification`).", ephemeral=True)
 
 
+# ------------------------------ Invite tracker ----------------------------
+# Needs the bot to have the "Manage Server" permission so it can see invite use counts.
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS invite_joins (
+        guild_id INTEGER, invitee_id INTEGER, inviter_id INTEGER, code TEXT,
+        joined_at INTEGER, gone INTEGER DEFAULT 0,
+        PRIMARY KEY (guild_id, invitee_id)
+    );
+    """
+)
+db.commit()
+
+invite_cache = {}   # guild_id -> {code: (uses, max_uses, inviter_id)}
+invite_lock = asyncio.Lock()
+
+
+async def snapshot_invites(guild: discord.Guild):
+    """Current invite use counts, or None if the bot can't see invites."""
+    try:
+        invs = await guild.invites()
+    except (discord.Forbidden, discord.HTTPException):
+        return None
+    return {i.code: (i.uses or 0, i.max_uses or 0, i.inviter.id if i.inviter else None) for i in invs}
+
+
+@bot.listen("on_ready")
+async def invite_cache_ready():
+    for g in bot.guilds:
+        snap = await snapshot_invites(g)
+        if snap is not None:
+            invite_cache[g.id] = snap
+
+
+@bot.listen("on_invite_create")
+async def invite_created(invite: discord.Invite):
+    if invite.guild:
+        invite_cache.setdefault(invite.guild.id, {})[invite.code] = (
+            invite.uses or 0, invite.max_uses or 0, invite.inviter.id if invite.inviter else None)
+
+
+@bot.listen("on_member_join")
+async def invite_member_joined(member: discord.Member):
+    if member.bot:
+        return
+    g = member.guild
+    async with invite_lock:  # two people joining at once could otherwise get mixed up
+        before = invite_cache.get(g.id)
+        after = await snapshot_invites(g)
+        if after is None:
+            return
+        invite_cache[g.id] = after
+    if before is None:
+        return
+    used = None
+    for code, (uses, _mx, inviter) in after.items():
+        if uses > before.get(code, (0, 0, None))[0]:
+            used = (code, inviter)
+            break
+    if not used:  # single-use invites vanish the moment they're used
+        for code, (uses, mx, inviter) in before.items():
+            if code not in after and mx and uses + 1 >= mx:
+                used = (code, inviter)
+                break
+    if not used or not used[1] or used[1] == member.id:
+        return
+    if q1("SELECT 1 FROM invite_joins WHERE guild_id=? AND invitee_id=?", g.id, member.id):
+        # rejoining doesn't count twice, the original inviter keeps the credit
+        run("UPDATE invite_joins SET gone=0 WHERE guild_id=? AND invitee_id=?", g.id, member.id)
+    else:
+        run("INSERT INTO invite_joins VALUES (?,?,?,?,?,0)", g.id, member.id, used[1], used[0], now())
+
+
+@bot.listen("on_member_remove")
+async def invite_member_left(member: discord.Member):
+    run("UPDATE invite_joins SET gone=1 WHERE guild_id=? AND invitee_id=?", member.guild.id, member.id)
+
+
+@bot.tree.command(name="inviteleaderboard", description="Top inviters in the server")
+async def inviteleaderboard(interaction: discord.Interaction):
+    g = interaction.guild
+    rows = q("SELECT inviter_id, COUNT(*) AS total, SUM(gone) AS gone FROM invite_joins WHERE guild_id=? "
+             "GROUP BY inviter_id ORDER BY (COUNT(*) - SUM(gone)) DESC, COUNT(*) DESC LIMIT 10", g.id)
+    if not rows:
+        return await interaction.response.send_message(
+            embed=embed("📨 Invite Leaderboard", "No invites tracked yet. Invites are counted from now on, "
+                                                 "so people who joined before tracking started aren't included."))
+    medals = ["🥇", "🥈", "🥉"]
+    lines = []
+    for i, r in enumerate(rows):
+        here = r["total"] - (r["gone"] or 0)
+        lines.append(f"{medals[i] if i < 3 else f'**{i + 1}.**'} <@{r['inviter_id']}> — **{here}** invites "
+                     f"({r['total']} joined, {r['gone'] or 0} left)")
+    e = embed("📨 Invite Leaderboard", "\n".join(lines))
+    e.set_footer(text="Ranked by people who joined with your invite and are still here")
+    await interaction.response.send_message(embed=e)
+
+
+@bot.tree.command(name="invites", description="See how many people someone has invited")
+@app_commands.describe(user="Who to check (default: you)")
+async def invites_cmd(interaction: discord.Interaction, user: Optional[discord.Member] = None):
+    user = user or interaction.user
+    r = q1("SELECT COUNT(*) AS total, COALESCE(SUM(gone),0) AS gone FROM invite_joins WHERE guild_id=? AND inviter_id=?",
+           interaction.guild_id, user.id)
+    here = r["total"] - r["gone"]
+    await interaction.response.send_message(
+        embed=embed("📨 Invites", f"{user.mention} has **{here}** invites ({r['total']} joined, {r['gone']} left)."))
+
+
 # ------------------------------ Background --------------------------------
 
 @tasks.loop(seconds=60)
