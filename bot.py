@@ -701,7 +701,9 @@ async def setup_quick(interaction: discord.Interaction):
                              app_commands.Choice(name="🏗️ Make a team", value="make_team"),
                              app_commands.Choice(name="💸 Bail / appeals", value="bail"),
                              app_commands.Choice(name="✅ Verification", value="verification"),
-                             app_commands.Choice(name="📕 Suspension rules", value="suspension_rules")])
+                             app_commands.Choice(name="📕 Suspension rules", value="suspension_rules"),
+                             app_commands.Choice(name="🤖 Command guide", value="cmds"),
+                             app_commands.Choice(name="🛡️ Staff command guide", value="staff_chat")])
 async def setup_panels(interaction: discord.Interaction, which: app_commands.Choice[str]):
     if not chan(interaction.guild, "tickets") and not chan(interaction.guild, "bail"):
         return await interaction.response.send_message("Run `/setup quick` first so I know which channels to use.", ephemeral=True)
@@ -2853,6 +2855,12 @@ def panel_specs(guild):
             buttons(("💵 Pay Bail", "cw:panel:bailinfo", discord.ButtonStyle.success),
                     ("🧹 Clear Offenses", "cw:panel:clearinfo", discord.ButtonStyle.secondary),
                     ("💸 Appeal My Suspension", "cw:panel:bail", discord.ButtonStyle.primary))),
+        "cmds": (
+            command_guide(),
+            None),
+        "staff_chat": (
+            staff_command_guide(),
+            None),
         "suspension_rules": (
             embed("📕 Suspension Rules",
                   "Each time you break the same rule, the punishment goes up a step. "
@@ -2864,7 +2872,51 @@ def panel_specs(guild):
 
 
 PANEL_LABEL = {"verification": "✅ verification", "tickets": "🎫 tickets", "make_team": "🏗️ make-a-team",
-               "bail": "💸 bail", "suspension_rules": "📕 suspension-rules"}
+               "bail": "💸 bail", "suspension_rules": "📕 suspension-rules", "cmds": "🤖 cmds (command guide)",
+               "staff_chat": "🛡️ staff-chat (staff command guide)"}
+
+
+def command_guide() -> discord.Embed:
+    e = embed("🤖 PBL Bot Commands", "Everything you can use. Type `/` and the command name.")
+    e.add_field(name="🏀 Teams", inline=False, value=
+                "`/team info` roster & record • `/team list` all teams • `/h2h` head-to-head\n"
+                "**Team leaders:** `/team sign` `/team release` `/lfg`\n"
+                "**Team Owner:** `/team promote` (Head Coach / Captain) `/team demote` `/team transfer` `/team disband`\n"
+                "`/team leave` leave your team • want a team? use the make-a-team channel")
+    e.add_field(name="⚔️ Team Wars", inline=False, value=
+                "`/war challenge` challenge a team • `/war report` report the score\n"
+                "`/war cancel` • `/war list` • unreported wars are voided automatically")
+    e.add_field(name="🏆 Standings & Playoffs", inline=False, value=
+                "`/standings` by division • `/division list` • `/playoffs bracket` • `/strikes` a team's strikes")
+    e.add_field(name="📊 Players", inline=False, value=
+                "`/card` or `/stats` your player card • `/leaderboard` top players • `/whois` Roblox account\n"
+                "`/position` change your positions • `/rank` your level • `/levels` top 10")
+    e.add_field(name="🆓 Free Agency & Trades", inline=False, value=
+                "`/fa join` `/fa leave` `/fa list` • `/trade` propose a 1-for-1 trade")
+    e.add_field(name="🚫 Discipline", inline=False, value=
+                "`/offenses` your record • `/warnings` your warnings • `/suspensions` who's suspended\n"
+                "Pay bail, clear offenses or appeal in the bail channel • get help in the tickets channel")
+    e.set_footer(text="PBL Bot • Staff commands are in the staff guide")
+    return e
+
+
+def staff_command_guide() -> discord.Embed:
+    e = embed("🛡️ Staff Commands", "Each level can also use everything in the levels below it.", COLOR_BAD)
+    e.add_field(name="🔰 Lower Staff", inline=False, value=
+                "Claim & close tickets • `/warn` • `/warnings @player` • `/poll` • `/admin overview`")
+    e.add_field(name="🛡️ Staff", inline=False, value=
+                "`/team create` • `/unwarn` • `/strike` `/unstrike` • `/shame` • `/announce` • `/giveaway` • "
+                "`/activitycheck` • `/powerrankings` • `/division set` `/division remove`\n"
+                "`/admin setresult` `/admin void` `/admin forcesign` `/admin removeplayer` `/admin fa join` `/admin fa remove`\n"
+                "Approve team request tickets")
+    e.add_field(name="⚔️ Higher Staff", inline=False, value=
+                "`/suspend` `/unsuspend` `/clearoffenses` • lift suspensions & clear offenses in bail tickets\n"
+                "`/admin deleteteam` • `/admin rosterlock` • `/playoffs start` `/playoffs cancel`")
+    e.add_field(name="👑 Admin", inline=False, value=
+                "`/setup quick` `panels` `roles` `verification` `unverified` `banlock` `unlock` `channels` `staffrole` "
+                "`rosterlimit` `cooldown` `voidhours` `bail` `newseason`\n`/purge` • `/forcereverify`")
+    e.set_footer(text="Before lifting a suspension or clearing offenses for money, check the Cash App payment arrived.")
+    return e
 
 
 async def post_panels(guild: discord.Guild, only=None, force=False):
