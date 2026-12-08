@@ -299,6 +299,8 @@ async def setup_limit(interaction: discord.Interaction, limit: app_commands.Rang
 
 @setup.command(name="newseason", description="Start a new season (records reset, old seasons kept)")
 async def setup_season(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.manage_guild:
+        return await interaction.response.send_message("Only people with **Manage Server** can start a new season.", ephemeral=True)
     c = cfg(interaction.guild_id)
     new = c["season"] + 1
     run("UPDATE config SET season=? WHERE guild_id=?", new, interaction.guild_id)
@@ -367,11 +369,21 @@ ROLES = [  # (config key, name, colour)
 ]
 
 
-async def _get_or_make_role(guild, name, color):
+STAFF_PERMS = discord.Permissions(manage_messages=True, moderate_members=True, mute_members=True,
+                                  move_members=True, manage_nicknames=True)
+
+
+async def _get_or_make_role(guild, name, color, perms=None):
     role = discord.utils.get(guild.roles, name=name)
     if role:
+        if perms and not perms.is_subset(role.permissions):
+            try:
+                await role.edit(permissions=role.permissions | perms, reason="PBL quick setup: staff permissions")
+            except discord.HTTPException:
+                pass
         return role, False
     return await guild.create_role(name=name, color=color, hoist=True, mentionable=True,
+                                   permissions=perms or discord.Permissions.none(),
                                    reason="PBL quick setup"), True
 
 
@@ -390,7 +402,7 @@ async def setup_quick(interaction: discord.Interaction):
     # Roles (league-wide). Existing ones with the same name are reused.
     roles = {}
     for key, name, color in ROLES:
-        role, new = await _get_or_make_role(g, name, color)
+        role, new = await _get_or_make_role(g, name, color, (STAFF_PERMS & me.guild_permissions) if key == "staff_role" else None)
         roles[key] = role
         made_roles += new
         run(f"UPDATE config SET {key}=? WHERE guild_id=?", role.id, g.id)
@@ -435,7 +447,7 @@ async def setup_quick(interaction: discord.Interaction):
                   "**Getting started**\n"
                   "📜 Read the rules\n"
                   "🆓 No team? Run `/fa join` so teams can find you\n"
-                  "🏗️ Want your own team? Run `/team create`\n"
+                  "🏗️ Want your own team? Ask staff in the make-a-team channel\n"
                   "⚔️ Challenge other teams with `/war challenge`\n\n"
                   "Good luck and have fun! 🎄")
         await created["👋・welcome"].send(embed=e)
@@ -473,28 +485,54 @@ bot.tree.add_command(setup)
 crew = app_commands.Group(name="team", description="Team commands")
 
 
-@crew.command(name="create", description="Create a team (you become Team Owner)")
-async def crew_create(interaction: discord.Interaction, name: app_commands.Range[str, 2, 32],
+TEAM_COLORS = {
+    "Red": 0xE63946, "Crimson": 0x9B111E, "Orange": 0xFF7A1A, "Gold": 0xF2C94C, "Yellow": 0xFFE14D,
+    "Lime": 0x9BE564, "Green": 0x2FA25A, "Dark Green": 0x14532D, "Teal": 0x14B8A6, "Cyan": 0x22D3EE,
+    "Sky Blue": 0x4FB8FF, "Blue": 0x2F6BFF, "Navy": 0x1E2A78, "Purple": 0x8B5CF6, "Violet": 0x6D28D9,
+    "Pink": 0xFF5DA2, "Hot Pink": 0xFF1493, "Brown": 0x8B5A2B, "White": 0xF5F5F5, "Silver": 0xB8C2CC,
+    "Gray": 0x6B7280, "Black": 0x111111,
+}
+
+
+@crew.command(name="create", description="Create a team (staff only)")
+@app_commands.describe(owner="Who will own the team", name="Team name", color="Team color (used for the team's role and embeds)",
+                       hex="Or type your own color as a hex code, like #FF7A1A", tag="Short tag, like BAL")
+@app_commands.choices(color=[app_commands.Choice(name=n, value=n) for n in TEAM_COLORS])
+async def crew_create(interaction: discord.Interaction, owner: discord.Member, name: app_commands.Range[str, 2, 32],
+                      color: app_commands.Choice[str],
+                      hex: Optional[app_commands.Range[str, 3, 7]] = None,
                       tag: Optional[app_commands.Range[str, 1, 5]] = None):
     g = interaction.guild
-    if membership(g.id, interaction.user.id):
-        return await interaction.response.send_message("You're already in a team. Leave it first.", ephemeral=True)
+    if not is_staff(interaction.user):
+        return await interaction.response.send_message(
+            "Only staff can make teams. Ask in the make-a-team channel and staff will set it up for you.", ephemeral=True)
+    if owner.bot:
+        return await interaction.response.send_message("A bot can't own a team.", ephemeral=True)
+    if membership(g.id, owner.id):
+        return await interaction.response.send_message(f"{owner.mention} is already on a team. They need to leave it first.", ephemeral=True)
     if crew_by_name(g.id, name):
         return await interaction.response.send_message("A team with that name already exists.", ephemeral=True)
+    team_color = discord.Color(TEAM_COLORS[color.value])
+    if hex:
+        try:
+            team_color = discord.Color(int(hex.strip().lstrip("#"), 16))
+        except ValueError:
+            return await interaction.response.send_message("That hex code isn't valid. Try something like `#FF7A1A`.", ephemeral=True)
     role_id = None
     try:
-        role = await g.create_role(name=name, mentionable=True, reason="Team created")
+        role = await g.create_role(name=name, color=team_color, hoist=True, mentionable=True, reason="Team created")
         role_id = role.id
     except discord.HTTPException:
         pass
     crew_id = run("INSERT INTO crews (guild_id, name, tag, role_id, created_at) VALUES (?,?,?,?,?)",
                   g.id, name, tag.upper() if tag else None, role_id, int(time.time()))
-    run("INSERT INTO members VALUES (?,?,?, 'captain')", g.id, interaction.user.id, crew_id)
-    run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
-    await give_role(g, interaction.user.id, role_id, True)
-    await sync_ranks(g, interaction.user.id)
+    run("INSERT INTO members VALUES (?,?,?, 'captain')", g.id, owner.id, crew_id)
+    run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, owner.id)
+    await give_role(g, owner.id, role_id, True)
+    await sync_ranks(g, owner.id)
     c = crew_by_id(crew_id)
-    e = embed("🏀 Team Created", f"**{crew_label(c)}**\nTeam Owner: {interaction.user.mention}", COLOR_GOOD)
+    e = embed("🏀 Team Created", f"**{crew_label(c)}**\nTeam Owner: {owner.mention}\n"
+                                 f"Color: **{color.name if not hex else hex.upper()}**\nMade by {interaction.user.mention}", team_color)
     await interaction.response.send_message(embed=e)
     await log(g, "transactions_ch", e)
 
@@ -526,7 +564,7 @@ async def crew_info(interaction: discord.Interaction, name: Optional[str] = None
 async def crew_list(interaction: discord.Interaction):
     rows = q("SELECT * FROM crews WHERE guild_id=? ORDER BY name", interaction.guild_id)
     if not rows:
-        return await interaction.response.send_message("No teams yet. Make one with `/team create`.")
+        return await interaction.response.send_message("No teams yet. Staff can make one with `/team create`.")
     text = "\n".join(f"• **{crew_label(c)}** — {len(roster(c['id']))} players" for c in rows)
     await interaction.response.send_message(embed=embed("Teams", text[:4000]))
 
@@ -885,7 +923,8 @@ async def trade(interaction: discord.Interaction, give: discord.Member, receive:
 
 
 # ------------------------------- /admin ----------------------------------
-admin = app_commands.Group(name="admin", description="Staff tools")
+admin = app_commands.Group(name="admin", description="Staff tools",
+                           default_permissions=discord.Permissions(manage_messages=True))
 
 
 async def staff_only(interaction) -> bool:
