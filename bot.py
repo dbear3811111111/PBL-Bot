@@ -3,14 +3,18 @@ Practical Basketball Team Wars Bot
 A PCW / PW-style league bot: teams, rosters, team wars, standings, stats,
 free agency and trades.  discord.py 2.4+  |  SQLite storage.
 """
+import asyncio
+import io
+import json
 import os
+import random
 import sqlite3
 import time
 from typing import Optional
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 DB_PATH = os.getenv("DB_PATH", "league.db")
@@ -73,11 +77,34 @@ db.executescript(
     """
 )
 db.commit()
-for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role"):
+for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role", "verified_role", "suspended_role"):
     try:
         db.execute(f"ALTER TABLE config ADD COLUMN {col} INTEGER")
     except sqlite3.OperationalError:
         pass  # already there
+db.commit()
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS settings (guild_id INTEGER, key TEXT, value INTEGER, PRIMARY KEY (guild_id, key));
+    CREATE TABLE IF NOT EXISTS suspensions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, reason TEXT,
+        mod_id INTEGER, created_at INTEGER, ends_at INTEGER, active INTEGER DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS strikes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, crew_id INTEGER, reason TEXT,
+        mod_id INTEGER, created_at INTEGER, active INTEGER DEFAULT 1
+    );
+    CREATE TABLE IF NOT EXISTS tickets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER, user_id INTEGER,
+        kind TEXT, data TEXT, status TEXT, claimed_by INTEGER, created_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS giveaways (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, channel_id INTEGER, message_id INTEGER,
+        prize TEXT, winners INTEGER, ends_at INTEGER, host_id INTEGER, ended INTEGER DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS giveaway_entries (giveaway_id INTEGER, user_id INTEGER, PRIMARY KEY (giveaway_id, user_id));
+    """
+)
 db.commit()
 
 
@@ -173,6 +200,34 @@ def embed(title, desc="", color=COLOR_MAIN):
     return discord.Embed(title=title, description=desc, color=color)
 
 
+def sget(guild_id, key):
+    row = q1("SELECT value FROM settings WHERE guild_id=? AND key=?", guild_id, key)
+    return row["value"] if row else None
+
+
+def sset(guild_id, key, value):
+    run("INSERT OR REPLACE INTO settings VALUES (?,?,?)", guild_id, key, value)
+
+
+def chan(guild: discord.Guild, key: str):
+    """A channel saved by /setup quick, e.g. chan(g, 'suspensions')."""
+    cid = sget(guild.id, key)
+    return guild.get_channel(cid) if cid else None
+
+
+async def post(guild: discord.Guild, key: str, e: discord.Embed, **kw):
+    ch = chan(guild, key)
+    if ch:
+        try:
+            return await ch.send(embed=e, **kw)
+        except discord.HTTPException:
+            return None
+
+
+async def modlog(guild: discord.Guild, e: discord.Embed, **kw):
+    await post(guild, "staff_logs", e, **kw)
+
+
 async def log(guild: discord.Guild, kind: str, e: discord.Embed):
     """kind = transactions_ch | wars_ch | results_ch"""
     ch_id = cfg(guild.id)[kind]
@@ -182,6 +237,8 @@ async def log(guild: discord.Guild, kind: str, e: discord.Embed):
             await ch.send(embed=e)
         except discord.HTTPException:
             pass
+    if kind in ("transactions_ch", "results_ch"):
+        await refresh_team_list(guild)
 
 
 async def give_role(guild: discord.Guild, user_id: int, role_id: Optional[int], add: bool):
@@ -258,6 +315,8 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 @bot.event
 async def on_ready():
     await bot.tree.sync()
+    if not background.is_running():
+        background.start()
     print(f"Logged in as {bot.user} — commands synced.")
 
 
@@ -366,7 +425,20 @@ ROLES = [  # (config key, name, colour)
     ("captain_role", "⭐ Captain", discord.Color.from_rgb(77, 163, 255)),
     ("player_role", "🏀 Player", discord.Color.from_rgb(47, 162, 90)),
     ("fa_role", "🆓 Free Agent", discord.Color.from_rgb(170, 170, 170)),
+    ("verified_role", "✅ Verified", discord.Color.from_rgb(61, 220, 132)),
+    ("suspended_role", "🚫 Suspended", discord.Color.from_rgb(60, 60, 60)),
 ]
+KEY_BY_NAME = {
+    "👋・welcome": "welcome", "📜・rules": "rules", "✅・verification": "verification",
+    "📢・announcements": "announcements", "🔄・updates": "updates", "📊・polls": "polls", "🎉・events": "events",
+    "🎁・giveaways": "giveaways", "🤡・wall-of-shame": "shame", "💬・general": "general", "🤖・cmds": "cmds",
+    "🆓・free-agents": "free_agents", "🔁・trade": "trade", "🏪・market": "market",
+    "📝・transactions": "transactions", "⚔️・team-wars": "team_wars", "🏆・team-war-scores": "team_war_scores",
+    "📈・power-rankings": "power_rankings", "📋・team-list": "team_list", "⚠️・team-strikes": "team_strikes",
+    "🔎・looking-for-game": "lfg", "🎫・tickets": "tickets", "🏗️・make-a-team": "make_team",
+    "🚫・suspensions": "suspensions", "📕・suspension-rules": "suspension_rules", "💸・bail": "bail",
+    "🛡️・staff-chat": "staff_chat", "📁・staff-logs": "staff_logs",
+}
 
 
 STAFF_PERMS = discord.Permissions(manage_messages=True, moderate_members=True, mute_members=True,
@@ -433,8 +505,24 @@ async def setup_quick(interaction: discord.Interaction):
                 created[ch_name] = ch
             if cfg_key:
                 run(f"UPDATE config SET {cfg_key}=? WHERE guild_id=?", ch.id, g.id)
+            if ch_name in KEY_BY_NAME:
+                sset(g.id, KEY_BY_NAME[ch_name], ch.id)
+        # Suspended players can read but not talk anywhere except the suspensions area (where bail is)
+        if cat_name != "🚫 ┃ SUSPENSIONS":
+            try:
+                await cat.set_permissions(roles["suspended_role"], send_messages=False, add_reactions=False,
+                                          create_public_threads=False, reason="PBL quick setup")
+                for ch in cat.text_channels:
+                    if ch.permissions_synced is False:
+                        await ch.set_permissions(roles["suspended_role"], send_messages=False, add_reactions=False)
+            except discord.HTTPException:
+                pass
 
     vcat = discord.utils.get(g.categories, name=VOICE[0]) or await g.create_category(VOICE[0], reason="PBL quick setup")
+    try:
+        await vcat.set_permissions(roles["suspended_role"], connect=False, speak=False, reason="PBL quick setup")
+    except discord.HTTPException:
+        pass
     for vc in VOICE[1]:
         if not discord.utils.get(vcat.voice_channels, name=vc):
             await g.create_voice_channel(vc, category=vcat, reason="PBL quick setup")
@@ -469,6 +557,10 @@ async def setup_quick(interaction: discord.Interaction):
                   "**Free agency:** `/fa join` `/fa leave` `/fa list` `/trade`")
         await created["🤖・cmds"].send(embed=e)
 
+    panel_keys = {KEY_BY_NAME[n] for n in created if n in KEY_BY_NAME}
+    await post_panels(g, only=panel_keys)
+    await refresh_team_list(g)
+
     e = embed("✅ Quick Setup Complete",
               f"Made **{made_channels}** channels and **{made_roles}** roles. Anything that already existed was kept.\n\n"
               f"• Bot logs are linked to 📝・transactions, ⚔️・team-wars and 🏆・team-war-scores\n"
@@ -477,6 +569,23 @@ async def setup_quick(interaction: discord.Interaction):
               f"**Last step:** in Server Settings → Roles, drag my role **above** all of these so I can hand them out. "
               f"Old channels weren't touched, so delete any you don't need.", COLOR_GOOD)
     await interaction.followup.send(embed=e)
+
+
+
+@setup.command(name="panels", description="Post (or re-post) the ticket, team request, bail, verify and rules panels")
+@app_commands.choices(which=[app_commands.Choice(name="All of them", value="all"),
+                             app_commands.Choice(name="🎫 Tickets", value="tickets"),
+                             app_commands.Choice(name="🏗️ Make a team", value="make_team"),
+                             app_commands.Choice(name="💸 Bail / appeals", value="bail"),
+                             app_commands.Choice(name="✅ Verification", value="verification"),
+                             app_commands.Choice(name="📕 Suspension rules", value="suspension_rules")])
+async def setup_panels(interaction: discord.Interaction, which: app_commands.Choice[str]):
+    if not chan(interaction.guild, "tickets") and not chan(interaction.guild, "bail"):
+        return await interaction.response.send_message("Run `/setup quick` first so I know which channels to use.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    await post_panels(interaction.guild, only=None if which.value == "all" else {which.value})
+    await refresh_team_list(interaction.guild)
+    await interaction.followup.send("Panels posted! ✅", ephemeral=True)
 
 
 bot.tree.add_command(setup)
@@ -502,22 +611,44 @@ async def crew_create(interaction: discord.Interaction, owner: discord.Member, n
                       color: app_commands.Choice[str],
                       hex: Optional[app_commands.Range[str, 3, 7]] = None,
                       tag: Optional[app_commands.Range[str, 1, 5]] = None):
-    g = interaction.guild
     if not is_staff(interaction.user):
         return await interaction.response.send_message(
             "Only staff can make teams. Ask in the make-a-team channel and staff will set it up for you.", ephemeral=True)
-    if owner.bot:
-        return await interaction.response.send_message("A bot can't own a team.", ephemeral=True)
-    if membership(g.id, owner.id):
-        return await interaction.response.send_message(f"{owner.mention} is already on a team. They need to leave it first.", ephemeral=True)
-    if crew_by_name(g.id, name):
-        return await interaction.response.send_message("A team with that name already exists.", ephemeral=True)
     team_color = discord.Color(TEAM_COLORS[color.value])
     if hex:
-        try:
-            team_color = discord.Color(int(hex.strip().lstrip("#"), 16))
-        except ValueError:
+        team_color = parse_color(hex)
+        if team_color is None:
             return await interaction.response.send_message("That hex code isn't valid. Try something like `#FF7A1A`.", ephemeral=True)
+    result = await create_team(interaction.guild, owner, name, team_color, tag, interaction.user,
+                               color.name if not hex else hex.upper())
+    if isinstance(result, str):
+        return await interaction.response.send_message(result, ephemeral=True)
+    await interaction.response.send_message(embed=result)
+
+
+def parse_color(text: str):
+    """'Orange', 'hot pink' or '#FF7A1A' -> Color, else None."""
+    t = (text or "").strip()
+    for n, v in TEAM_COLORS.items():
+        if n.lower() == t.lower():
+            return discord.Color(v)
+    try:
+        return discord.Color(int(t.lstrip("#"), 16)) if 3 <= len(t.lstrip("#")) <= 6 else None
+    except ValueError:
+        return None
+
+
+async def create_team(g: discord.Guild, owner: discord.Member, name: str, team_color: discord.Color,
+                      tag: Optional[str], made_by: discord.abc.User, color_label: str):
+    """Makes the team. Returns the announcement embed, or an error message string."""
+    if owner.bot:
+        return "A bot can't own a team."
+    if membership(g.id, owner.id):
+        return f"{owner.mention} is already on a team. They need to leave it first."
+    if is_suspended(g.id, owner.id):
+        return f"{owner.mention} is suspended and can't own a team."
+    if crew_by_name(g.id, name):
+        return "A team with that name already exists."
     role_id = None
     try:
         role = await g.create_role(name=name, color=team_color, hoist=True, mentionable=True, reason="Team created")
@@ -525,16 +656,16 @@ async def crew_create(interaction: discord.Interaction, owner: discord.Member, n
     except discord.HTTPException:
         pass
     crew_id = run("INSERT INTO crews (guild_id, name, tag, role_id, created_at) VALUES (?,?,?,?,?)",
-                  g.id, name, tag.upper() if tag else None, role_id, int(time.time()))
+                  g.id, name, tag.upper()[:5] if tag else None, role_id, int(time.time()))
     run("INSERT INTO members VALUES (?,?,?, 'captain')", g.id, owner.id, crew_id)
     run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, owner.id)
     await give_role(g, owner.id, role_id, True)
     await sync_ranks(g, owner.id)
     c = crew_by_id(crew_id)
     e = embed("🏀 Team Created", f"**{crew_label(c)}**\nTeam Owner: {owner.mention}\n"
-                                 f"Color: **{color.name if not hex else hex.upper()}**\nMade by {interaction.user.mention}", team_color)
-    await interaction.response.send_message(embed=e)
+                                 f"Color: **{color_label}**\nMade by {made_by.mention}", team_color)
     await log(g, "transactions_ch", e)
+    return e
 
 
 @crew.command(name="info", description="Show a team's roster and record")
@@ -579,6 +710,8 @@ async def crew_sign(interaction: discord.Interaction, player: discord.Member):
         return await interaction.response.send_message("You can't sign a bot.", ephemeral=True)
     if membership(g.id, player.id):
         return await interaction.response.send_message("That player is already on a team.", ephemeral=True)
+    if is_suspended(g.id, player.id):
+        return await interaction.response.send_message("That player is suspended and can't be signed.", ephemeral=True)
     if len(roster(c["id"])) >= cfg(g.id)["roster_limit"]:
         return await interaction.response.send_message("Your roster is full.", ephemeral=True)
     if q1("SELECT 1 FROM offers WHERE crew_id=? AND user_id=? AND status='pending'", c["id"], player.id):
@@ -872,11 +1005,15 @@ async def fa_join(interaction: discord.Interaction, note: Optional[app_commands.
     g = interaction.guild
     if membership(g.id, interaction.user.id):
         return await interaction.response.send_message("You're on a team already.", ephemeral=True)
+    if is_suspended(g.id, interaction.user.id):
+        return await interaction.response.send_message("You're suspended, so you can't sign up as a free agent.", ephemeral=True)
     run("INSERT OR REPLACE INTO free_agents VALUES (?,?,?,?)", g.id, interaction.user.id, note or "", int(time.time()))
     await sync_ranks(g, interaction.user.id)
     e = embed("🆓 New Free Agent", f"{interaction.user.mention}\n{note or ''}")
-    await interaction.response.send_message(embed=e)
-    await log(g, "transactions_ch", e)
+    e.set_thumbnail(url=interaction.user.display_avatar.url)
+    await interaction.response.send_message(embed=e, ephemeral=bool(chan(g, "free_agents")))
+    if not await post(g, "free_agents", e):
+        await log(g, "transactions_ch", e)
 
 
 @fa.command(name="leave", description="Remove yourself from the free agent list")
@@ -981,6 +1118,653 @@ async def admin_removeplayer(interaction: discord.Interaction, player: discord.M
 
 bot.tree.add_command(admin)
 
+# ==========================================================================
+#  LEAGUE OPERATIONS: suspensions, strikes, tickets, verification,
+#  announcements, polls, giveaways, power rankings, team list, LFG, welcome
+# ==========================================================================
+
+def now() -> int:
+    return int(time.time())
+
+
+def staff_role_mention(guild: discord.Guild) -> str:
+    rid = cfg(guild.id)["staff_role"]
+    return f"<@&{rid}>" if rid else ""
+
+
+DURATIONS = {"1 Day": 86400, "3 Days": 3 * 86400, "1 Week": 7 * 86400, "2 Weeks": 14 * 86400,
+             "1 Month": 30 * 86400, "Permanent": 0}
+GIVEAWAY_LENGTHS = {"1 Hour": 3600, "6 Hours": 6 * 3600, "12 Hours": 12 * 3600, "1 Day": 86400,
+                    "3 Days": 3 * 86400, "1 Week": 7 * 86400}
+NUMBER_EMOJI = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣"]
+
+
+def staff_check():
+    async def predicate(interaction: discord.Interaction) -> bool:
+        if not is_staff(interaction.user):
+            await interaction.response.send_message("Staff only.", ephemeral=True)
+            return False
+        return True
+    return app_commands.check(predicate)
+
+
+# ------------------------------ Suspensions -------------------------------
+
+def is_suspended(guild_id, user_id):
+    return q1("SELECT * FROM suspensions WHERE guild_id=? AND user_id=? AND active=1 "
+              "AND (ends_at IS NULL OR ends_at > ?)", guild_id, user_id, now())
+
+
+async def set_suspended_role(guild: discord.Guild, user_id: int, on: bool):
+    await give_role(guild, user_id, cfg(guild.id)["suspended_role"], on)
+
+
+@bot.tree.command(name="suspend", description="Suspend a player (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.describe(player="Who to suspend", length="How long", reason="Why they're suspended")
+@app_commands.choices(length=[app_commands.Choice(name=k, value=k) for k in DURATIONS])
+@staff_check()
+async def suspend_cmd(interaction: discord.Interaction, player: discord.Member,
+                      length: app_commands.Choice[str], reason: app_commands.Range[str, 3, 300]):
+    g = interaction.guild
+    if player.bot or is_staff(player) and not interaction.user.guild_permissions.manage_guild:
+        return await interaction.response.send_message("You can't suspend that person.", ephemeral=True)
+    secs = DURATIONS[length.value]
+    ends = now() + secs if secs else None
+    run("UPDATE suspensions SET active=0 WHERE guild_id=? AND user_id=? AND active=1", g.id, player.id)
+    sid = run("INSERT INTO suspensions (guild_id, user_id, reason, mod_id, created_at, ends_at) VALUES (?,?,?,?,?,?)",
+              g.id, player.id, reason, interaction.user.id, now(), ends)
+    run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", g.id, player.id)
+    await set_suspended_role(g, player.id, True)
+    until = f"<t:{ends}:F> (<t:{ends}:R>)" if ends else "**Permanent**"
+    e = embed(f"🚫 Suspension #{sid}", f"**Player:** {player.mention}\n**Length:** {length.value}\n**Ends:** {until}\n"
+                                      f"**Reason:** {reason}\n**By:** {interaction.user.mention}", COLOR_BAD)
+    await interaction.response.send_message(embed=e)
+    await post(g, "suspensions", e)
+    await modlog(g, e)
+    try:
+        bail = chan(g, "bail")
+        await player.send(embed=embed(f"🚫 You were suspended in {g.name}",
+                                      f"**Length:** {length.value}\n**Ends:** {until}\n**Reason:** {reason}\n\n"
+                                      f"You can't play in team wars or join teams while suspended."
+                                      + (f"\nTo appeal, go to {bail.mention}." if bail else ""), COLOR_BAD))
+    except discord.HTTPException:
+        pass
+
+
+async def lift_suspension(guild: discord.Guild, user_id: int, by: str, reason: str):
+    run("UPDATE suspensions SET active=0 WHERE guild_id=? AND user_id=? AND active=1", guild.id, user_id)
+    await set_suspended_role(guild, user_id, False)
+    e = embed("✅ Suspension Lifted", f"**Player:** <@{user_id}>\n**By:** {by}\n**Reason:** {reason}", COLOR_GOOD)
+    await post(guild, "suspensions", e)
+    await modlog(guild, e)
+    member = guild.get_member(user_id)
+    if member:
+        try:
+            await member.send(embed=embed(f"✅ Your suspension in {guild.name} is over", reason, COLOR_GOOD))
+        except discord.HTTPException:
+            pass
+    return e
+
+
+@bot.tree.command(name="unsuspend", description="Lift a player's suspension (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@staff_check()
+async def unsuspend_cmd(interaction: discord.Interaction, player: discord.Member,
+                        reason: Optional[app_commands.Range[str, 0, 300]] = None):
+    if not is_suspended(interaction.guild_id, player.id):
+        return await interaction.response.send_message("They aren't suspended.", ephemeral=True)
+    e = await lift_suspension(interaction.guild, player.id, interaction.user.mention, reason or "Lifted by staff")
+    await interaction.response.send_message(embed=e)
+
+
+@bot.tree.command(name="suspensions", description="See everyone who is suspended right now")
+async def suspensions_cmd(interaction: discord.Interaction):
+    rows = q("SELECT * FROM suspensions WHERE guild_id=? AND active=1 AND (ends_at IS NULL OR ends_at > ?) "
+             "ORDER BY created_at DESC LIMIT 25", interaction.guild_id, now())
+    lines = [f"`#{r['id']}` <@{r['user_id']}> — " + (f"ends <t:{r['ends_at']}:R>" if r["ends_at"] else "permanent")
+             + f"\n  └ {r['reason'][:80]}" for r in rows]
+    await interaction.response.send_message(embed=embed("🚫 Active Suspensions", "\n".join(lines) or "Nobody is suspended."))
+
+
+# -------------------------------- Strikes ---------------------------------
+
+def active_strikes(crew_id):
+    return q("SELECT * FROM strikes WHERE crew_id=? AND active=1 ORDER BY created_at", crew_id)
+
+
+@bot.tree.command(name="strike", description="Give a team a strike (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.autocomplete(team=crew_autocomplete)
+@staff_check()
+async def strike_cmd(interaction: discord.Interaction, team: str, reason: app_commands.Range[str, 3, 300]):
+    g = interaction.guild
+    c = crew_by_name(g.id, team)
+    if not c:
+        return await interaction.response.send_message("Team not found.", ephemeral=True)
+    sid = run("INSERT INTO strikes (guild_id, crew_id, reason, mod_id, created_at) VALUES (?,?,?,?,?)",
+              g.id, c["id"], reason, interaction.user.id, now())
+    count = len(active_strikes(c["id"]))
+    extra = "\n\n🚨 **This team has 3 or more strikes. Staff will review it.**" if count >= 3 else ""
+    e = embed(f"⚠️ Strike {count}/3 — {crew_label(c)}", f"**Reason:** {reason}\n**Strike ID:** `{sid}`\n"
+                                                         f"**By:** {interaction.user.mention}{extra}", COLOR_BAD)
+    await interaction.response.send_message(embed=e)
+    await post(g, "team_strikes", e, content=f"<@&{c['role_id']}>" if c["role_id"] else None)
+    await modlog(g, e)
+
+
+@bot.tree.command(name="unstrike", description="Remove a strike by its ID (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@staff_check()
+async def unstrike_cmd(interaction: discord.Interaction, strike_id: int):
+    r = q1("SELECT * FROM strikes WHERE id=? AND guild_id=? AND active=1", strike_id, interaction.guild_id)
+    if not r:
+        return await interaction.response.send_message("No active strike with that ID.", ephemeral=True)
+    run("UPDATE strikes SET active=0 WHERE id=?", strike_id)
+    c = crew_by_id(r["crew_id"])
+    e = embed("✅ Strike Removed", f"Strike `{strike_id}` removed from **{crew_label(c) if c else 'a deleted team'}**.\n"
+                                  f"By {interaction.user.mention}", COLOR_GOOD)
+    await interaction.response.send_message(embed=e)
+    await post(interaction.guild, "team_strikes", e)
+    await modlog(interaction.guild, e)
+
+
+@bot.tree.command(name="strikes", description="See a team's strikes")
+@app_commands.autocomplete(team=crew_autocomplete)
+async def strikes_cmd(interaction: discord.Interaction, team: str):
+    c = crew_by_name(interaction.guild_id, team)
+    if not c:
+        return await interaction.response.send_message("Team not found.", ephemeral=True)
+    rows = active_strikes(c["id"])
+    lines = [f"`{r['id']}` <t:{r['created_at']}:d> — {r['reason'][:100]}" for r in rows]
+    await interaction.response.send_message(embed=embed(f"⚠️ {crew_label(c)} — {len(rows)}/3 strikes",
+                                                        "\n".join(lines) or "No strikes. Clean record!"))
+
+
+# ----------------------------- Wall of shame ------------------------------
+
+@bot.tree.command(name="shame", description="Put someone on the wall of shame (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@staff_check()
+async def shame_cmd(interaction: discord.Interaction, player: discord.Member, reason: app_commands.Range[str, 3, 300]):
+    e = embed("🤡 Wall of Shame", f"{player.mention}\n\n{reason}", discord.Color.from_rgb(255, 93, 162))
+    e.set_thumbnail(url=player.display_avatar.url)
+    msg = await post(interaction.guild, "shame", e)
+    await interaction.response.send_message("Posted to the wall of shame." if msg else "I can't find the wall-of-shame channel. Run `/setup quick`.",
+                                            ephemeral=True)
+
+
+# ----------------------------- Announcements ------------------------------
+
+class AnnounceModal(discord.ui.Modal, title="New Announcement"):
+    headline = discord.ui.TextInput(label="Title", max_length=200)
+    body = discord.ui.TextInput(label="Message", style=discord.TextStyle.paragraph, max_length=3800)
+
+    def __init__(self, key: str, ping: str):
+        super().__init__()
+        self.key, self.ping = key, ping
+
+    async def on_submit(self, interaction: discord.Interaction):
+        e = embed(f"📢 {self.headline.value}", self.body.value)
+        e.set_footer(text=f"Posted by {interaction.user.display_name}")
+        e.timestamp = discord.utils.utcnow()
+        content = {"everyone": "@everyone", "here": "@here"}.get(self.ping)
+        msg = await post(interaction.guild, self.key, e, content=content,
+                         allowed_mentions=discord.AllowedMentions(everyone=True))
+        await interaction.response.send_message("Announcement posted!" if msg else "I can't find that channel. Run `/setup quick`.",
+                                                ephemeral=True)
+
+
+@bot.tree.command(name="announce", description="Post an announcement (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.choices(
+    channel=[app_commands.Choice(name="📢 announcements", value="announcements"),
+             app_commands.Choice(name="🔄 updates", value="updates"),
+             app_commands.Choice(name="🎉 events", value="events"),
+             app_commands.Choice(name="📈 power-rankings", value="power_rankings")],
+    ping=[app_commands.Choice(name="No ping", value="none"), app_commands.Choice(name="@here", value="here"),
+          app_commands.Choice(name="@everyone", value="everyone")])
+@staff_check()
+async def announce_cmd(interaction: discord.Interaction, channel: app_commands.Choice[str],
+                       ping: Optional[app_commands.Choice[str]] = None):
+    await interaction.response.send_modal(AnnounceModal(channel.value, ping.value if ping else "none"))
+
+
+# --------------------------------- Polls ----------------------------------
+
+@bot.tree.command(name="poll", description="Start a poll in the polls channel (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.describe(question="What are you asking?", options="2 to 5 choices separated by | like: Yes | No | Maybe")
+@staff_check()
+async def poll_cmd(interaction: discord.Interaction, question: app_commands.Range[str, 3, 250], options: str):
+    opts = [o.strip() for o in options.split("|") if o.strip()][:5]
+    if len(opts) < 2:
+        return await interaction.response.send_message("Give at least 2 options, separated by `|`.", ephemeral=True)
+    e = embed(f"📊 {question}", "\n\n".join(f"{NUMBER_EMOJI[i]}  {o}" for i, o in enumerate(opts)))
+    e.set_footer(text=f"Poll by {interaction.user.display_name} • React to vote")
+    msg = await post(interaction.guild, "polls", e)
+    if not msg:
+        return await interaction.response.send_message("I can't find the polls channel. Run `/setup quick`.", ephemeral=True)
+    for i in range(len(opts)):
+        await msg.add_reaction(NUMBER_EMOJI[i])
+    await interaction.response.send_message(f"Poll posted in {msg.channel.mention}!", ephemeral=True)
+
+
+# ------------------------------- Giveaways --------------------------------
+
+def giveaway_embed(gw, entries: int, ended=False, winners_text=""):
+    if ended:
+        return embed(f"🎁 GIVEAWAY ENDED: {gw['prize']}",
+                     f"**Winner{'s' if gw['winners'] > 1 else ''}:** {winners_text or 'Nobody entered 😢'}\n"
+                     f"**Entries:** {entries}\nHosted by <@{gw['host_id']}>", discord.Color.dark_gray())
+    return embed(f"🎁 GIVEAWAY: {gw['prize']}",
+                 f"Click **🎉 Enter** to join!\n\n**Ends:** <t:{gw['ends_at']}:R>\n**Winners:** {gw['winners']}\n"
+                 f"**Entries:** {entries}\nHosted by <@{gw['host_id']}>", discord.Color.from_rgb(255, 212, 59))
+
+
+@bot.tree.command(name="giveaway", description="Start a giveaway (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@app_commands.choices(length=[app_commands.Choice(name=k, value=k) for k in GIVEAWAY_LENGTHS])
+@staff_check()
+async def giveaway_cmd(interaction: discord.Interaction, prize: app_commands.Range[str, 2, 200],
+                       length: app_commands.Choice[str], winners: app_commands.Range[int, 1, 10] = 1):
+    g = interaction.guild
+    ch = chan(g, "giveaways")
+    if not ch:
+        return await interaction.response.send_message("I can't find the giveaways channel. Run `/setup quick`.", ephemeral=True)
+    ends = now() + GIVEAWAY_LENGTHS[length.value]
+    gid = run("INSERT INTO giveaways (guild_id, channel_id, prize, winners, ends_at, host_id) VALUES (?,?,?,?,?,?)",
+              g.id, ch.id, prize, winners, ends, interaction.user.id)
+    gw = q1("SELECT * FROM giveaways WHERE id=?", gid)
+    msg = await ch.send(embed=giveaway_embed(gw, 0),
+                        view=buttons(("🎉 Enter", f"cw:gw:enter:{gid}", discord.ButtonStyle.success)))
+    run("UPDATE giveaways SET message_id=? WHERE id=?", msg.id, gid)
+    await interaction.response.send_message(f"Giveaway started in {ch.mention}!", ephemeral=True)
+
+
+async def on_giveaway(interaction: discord.Interaction, parts):
+    gw = q1("SELECT * FROM giveaways WHERE id=?", int(parts[3]))
+    if not gw or gw["ended"]:
+        return await deny(interaction, "This giveaway is over.")
+    if is_suspended(gw["guild_id"], interaction.user.id):
+        return await deny(interaction, "Suspended players can't enter giveaways.")
+    if q1("SELECT 1 FROM giveaway_entries WHERE giveaway_id=? AND user_id=?", gw["id"], interaction.user.id):
+        run("DELETE FROM giveaway_entries WHERE giveaway_id=? AND user_id=?", gw["id"], interaction.user.id)
+        note = "You left the giveaway."
+    else:
+        run("INSERT INTO giveaway_entries VALUES (?,?)", gw["id"], interaction.user.id)
+        note = "You're entered! 🎉 Good luck. (Click again to leave.)"
+    count = q1("SELECT COUNT(*) AS n FROM giveaway_entries WHERE giveaway_id=?", gw["id"])["n"]
+    await interaction.response.edit_message(embed=giveaway_embed(gw, count))
+    await interaction.followup.send(note, ephemeral=True)
+
+
+async def end_giveaway(gw):
+    run("UPDATE giveaways SET ended=1 WHERE id=?", gw["id"])
+    guild = bot.get_guild(gw["guild_id"])
+    ch = guild.get_channel(gw["channel_id"]) if guild else None
+    if not ch:
+        return
+    entries = [r["user_id"] for r in q("SELECT user_id FROM giveaway_entries WHERE giveaway_id=?", gw["id"])]
+    picks = random.sample(entries, min(gw["winners"], len(entries)))
+    text = " ".join(f"<@{u}>" for u in picks)
+    try:
+        msg = await ch.fetch_message(gw["message_id"])
+        await msg.edit(embed=giveaway_embed(gw, len(entries), True, text), view=None)
+    except discord.HTTPException:
+        pass
+    await ch.send(f"🎉 Congrats {text}! You won **{gw['prize']}**! Open a ticket to claim it." if picks
+                  else f"Nobody entered the **{gw['prize']}** giveaway.")
+
+
+# ---------------------------- Power rankings ------------------------------
+
+@bot.tree.command(name="powerrankings", description="Post power rankings from the standings (staff only)")
+@app_commands.default_permissions(manage_messages=True)
+@staff_check()
+async def powerrankings_cmd(interaction: discord.Interaction, note: Optional[app_commands.Range[str, 0, 500]] = None):
+    g = interaction.guild
+    season = cfg(g.id)["season"]
+    rows = []
+    for c in q("SELECT * FROM crews WHERE guild_id=?", g.id):
+        w, l, pf, pa = crew_record(c["id"], season)
+        strikes = len(active_strikes(c["id"]))
+        # wins count most, point difference breaks ties, strikes cost you
+        rows.append((w * 3 - l - strikes * 2 + (pf - pa) / 100, c, w, l, pf - pa, strikes))
+    rows.sort(key=lambda r: r[0], reverse=True)
+    lines = []
+    for i, (_, c, w, l, diff, st) in enumerate(rows[:20], 1):
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"**{i}.**")
+        lines.append(f"{medal} **{crew_label(c)}** — {w}-{l} ({diff:+})" + (f" ⚠️{st}" if st else ""))
+    e = embed(f"📈 Season {season} Power Rankings", ((note + "\n\n") if note else "") + ("\n".join(lines) or "No teams yet."))
+    e.timestamp = discord.utils.utcnow()
+    msg = await post(g, "power_rankings", e)
+    await interaction.response.send_message("Power rankings posted!" if msg else "I can't find the power-rankings channel.",
+                                            ephemeral=True)
+
+
+# --------------------------- Auto team list -------------------------------
+
+async def refresh_team_list(guild: discord.Guild):
+    ch = chan(guild, "team_list")
+    if not ch:
+        return
+    season = cfg(guild.id)["season"]
+    lines = []
+    for c in q("SELECT * FROM crews WHERE guild_id=? ORDER BY name COLLATE NOCASE", guild.id):
+        players = roster(c["id"])
+        owner = next((p["user_id"] for p in players if p["rank"] == "captain"), None)
+        w, l, _, _ = crew_record(c["id"], season)
+        role = f"<@&{c['role_id']}>" if c["role_id"] else f"**{crew_label(c)}**"
+        lines.append(f"{role} — 👑 {f'<@{owner}>' if owner else 'none'} • {len(players)}/{cfg(guild.id)['roster_limit']} • {w}-{l}")
+    text = "\n".join(lines) or "No teams yet."
+    if len(text) > 4000:
+        text = text[:3990] + "\n…"
+    e = embed(f"📋 PBL Teams ({len(lines)})", text)
+    e.set_footer(text="Updates automatically")
+    e.timestamp = discord.utils.utcnow()
+    mid = sget(guild.id, "team_list_msg")
+    try:
+        if mid:
+            msg = await ch.fetch_message(mid)
+            await msg.edit(embed=e)
+            return
+    except discord.HTTPException:
+        pass
+    try:
+        msg = await ch.send(embed=e)
+        sset(guild.id, "team_list_msg", msg.id)
+    except discord.HTTPException:
+        pass
+
+
+# --------------------------- Looking for game -----------------------------
+
+@bot.tree.command(name="lfg", description="Tell everyone your team is looking for a game")
+@app_commands.choices(format=[app_commands.Choice(name=f, value=f) for f in FORMATS])
+@app_commands.describe(when="When you want to play, e.g. 'Now' or '9pm EST'")
+async def lfg_cmd(interaction: discord.Interaction, format: app_commands.Choice[str], when: app_commands.Range[str, 1, 80],
+                  note: Optional[app_commands.Range[str, 0, 200]] = None):
+    c = leader_crew(interaction.user)
+    if not c:
+        return await interaction.response.send_message("Only team leaders can post LFG.", ephemeral=True)
+    e = embed("🔎 Looking For Game", f"**{crew_label(c)}** wants a **{format.value}**\n🕒 {when}\n"
+                                    + (f"📝 {note}\n" if note else "")
+                                    + f"\nLeaders: challenge them with `/war challenge opponent:{c['name']}`")
+    msg = await post(interaction.guild, "lfg", e)
+    await interaction.response.send_message(f"Posted in {msg.channel.mention}!" if msg else "I can't find the looking-for-game channel.",
+                                            ephemeral=True)
+
+
+# ------------------------------ Verification ------------------------------
+
+async def on_verify(interaction: discord.Interaction, parts):
+    rid = cfg(interaction.guild_id)["verified_role"]
+    role = interaction.guild.get_role(rid) if rid else None
+    if not role:
+        return await deny(interaction, "Verification isn't set up yet. Ask staff to run `/setup quick`.")
+    if role in interaction.user.roles:
+        return await deny(interaction, "You're already verified ✅")
+    try:
+        await interaction.user.add_roles(role, reason="Verified")
+    except discord.HTTPException:
+        return await deny(interaction, "I couldn't give you the role. Ask staff to move my role higher.")
+    await deny(interaction, "✅ You're verified! Welcome to PBL.")
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    ch = chan(member.guild, "welcome")
+    if not ch:
+        return
+    verify = chan(member.guild, "verification")
+    rules = chan(member.guild, "rules")
+    e = embed(f"👋 Welcome to PBL, {member.display_name}!",
+              f"Hey {member.mention}, welcome to the **Practical Basketball League**!\n\n"
+              + (f"📜 Read the rules in {rules.mention}\n" if rules else "")
+              + (f"✅ Verify in {verify.mention}\n" if verify else "")
+              + f"🆓 Run `/fa join` to get on a team\n\nYou're member **#{member.guild.member_count}** 🏀")
+    e.set_thumbnail(url=member.display_avatar.url)
+    try:
+        await ch.send(embed=e)
+    except discord.HTTPException:
+        pass
+
+
+# -------------------------------- Tickets ---------------------------------
+
+TICKET_KINDS = {
+    "help":    ("🆘", "General Help"),
+    "report":  ("🚨", "Report a Player"),
+    "dispute": ("⚖️", "Score Dispute"),
+    "prize":   ("🎁", "Claim a Prize"),
+    "team":    ("🏗️", "Team Request"),
+    "bail":    ("💸", "Suspension Appeal"),
+}
+
+
+class TicketModal(discord.ui.Modal):
+    def __init__(self, kind: str):
+        emoji, label = TICKET_KINDS[kind]
+        super().__init__(title=f"{emoji} {label}"[:45])
+        self.kind = kind
+        self.fields = {}
+        spec = {
+            "help": [("details", "What do you need help with?", True)],
+            "report": [("who", "Who are you reporting? (username)", False),
+                       ("details", "What happened? Include proof links", True)],
+            "dispute": [("war", "War number (from /war list)", False),
+                        ("details", "What's wrong with the score?", True)],
+            "prize": [("details", "Which giveaway did you win?", True)],
+            "team": [("name", "Team name", False), ("tag", "Short tag (up to 5 letters, optional)", False),
+                     ("color", "Team color (like Orange, Navy, or #FF7A1A)", False),
+                     ("details", "Anything else staff should know?", True)],
+            "bail": [("details", "Why should your suspension be lifted?", True)],
+        }[kind]
+        for key, label, long in spec:
+            item = discord.ui.TextInput(label=label[:45], style=discord.TextStyle.paragraph if long else discord.TextStyle.short,
+                                        max_length=1000 if long else 50,
+                                        required=not (kind == "team" and key in ("tag", "details")))
+            self.fields[key] = item
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        data = {k: v.value for k, v in self.fields.items()}
+        await open_ticket(interaction, self.kind, data)
+
+
+async def ticket_category(guild: discord.Guild):
+    cat = discord.utils.get(guild.categories, name="🎫 ┃ OPEN TICKETS")
+    if cat:
+        return cat
+    staff = guild.get_role(cfg(guild.id)["staff_role"] or 0)
+    ow = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
+          guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)}
+    if staff:
+        ow[staff] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+    return await guild.create_category("🎫 ┃ OPEN TICKETS", overwrites=ow, reason="Ticket system")
+
+
+async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
+    g, user = interaction.guild, interaction.user
+    existing = q1("SELECT * FROM tickets WHERE guild_id=? AND user_id=? AND kind=? AND status='open'", g.id, user.id, kind)
+    if existing and g.get_channel(existing["channel_id"]):
+        return await interaction.response.send_message(f"You already have one open: <#{existing['channel_id']}>", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    emoji, label = TICKET_KINDS[kind]
+    cat = await ticket_category(g)
+    staff = g.get_role(cfg(g.id)["staff_role"] or 0)
+    ow = {g.default_role: discord.PermissionOverwrite(view_channel=False),
+          user: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, embed_links=True,
+                                            read_message_history=True),
+          g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True,
+                                            read_message_history=True)}
+    if staff:
+        ow[staff] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+    tid = run("INSERT INTO tickets (guild_id, user_id, kind, data, status, created_at) VALUES (?,?,?,?, 'open', ?)",
+              g.id, user.id, kind, json.dumps(data), now())
+    name = f"{emoji}・{kind}-{tid:04d}-{user.name}"[:95]
+    ch = await g.create_text_channel(name, category=cat, overwrites=ow, topic=f"{label} ticket for {user} (#{tid})",
+                                     reason="Ticket opened")
+    run("UPDATE tickets SET channel_id=? WHERE id=?", ch.id, tid)
+    pretty = {"details": "Details", "who": "Reported player", "war": "War #", "name": "Team name", "tag": "Tag", "color": "Color"}
+    e = embed(f"{emoji} {label} — Ticket #{tid}", f"Opened by {user.mention}\nStaff will be with you soon.")
+    for k, v in data.items():
+        if v:
+            e.add_field(name=pretty.get(k, k), value=v[:1000], inline=k != "details")
+    if kind == "bail":
+        s = is_suspended(g.id, user.id)
+        e.add_field(name="Suspension", value=(f"#{s['id']} — {s['reason'][:200]}\n" +
+                                              (f"Ends <t:{s['ends_at']}:R>" if s["ends_at"] else "Permanent")) if s else "Not currently suspended",
+                    inline=False)
+    items = [("🙋 Claim", f"cw:ticket:claim:{tid}", discord.ButtonStyle.secondary)]
+    if kind == "team":
+        items.append(("✅ Approve Team", f"cw:ticket:approve:{tid}", discord.ButtonStyle.success))
+    if kind == "bail":
+        items.append(("🔓 Lift Suspension", f"cw:ticket:unsuspend:{tid}", discord.ButtonStyle.success))
+    items.append(("🔒 Close", f"cw:ticket:close:{tid}", discord.ButtonStyle.danger))
+    await ch.send(content=f"{user.mention} {staff_role_mention(g)}", embed=e, view=buttons(*items),
+                  allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+    await modlog(g, embed(f"🎫 Ticket #{tid} opened", f"{label} by {user.mention} → {ch.mention}"))
+    await interaction.followup.send(f"Your ticket is open: {ch.mention}", ephemeral=True)
+
+
+async def on_panel(interaction: discord.Interaction, parts):
+    kind = parts[2]
+    if kind == "bail" and not is_suspended(interaction.guild_id, interaction.user.id):
+        return await deny(interaction, "You're not suspended, so there's nothing to appeal 🙂")
+    if kind == "team" and membership(interaction.guild_id, interaction.user.id):
+        return await deny(interaction, "You're already on a team. Leave it before requesting a new one.")
+    await interaction.response.send_modal(TicketModal(kind))
+
+
+async def on_ticket(interaction: discord.Interaction, parts):
+    action, tid = parts[2], int(parts[3])
+    t = q1("SELECT * FROM tickets WHERE id=?", tid)
+    g = interaction.guild
+    if not t or t["status"] != "open":
+        return await deny(interaction, "This ticket is already closed.")
+    staff = is_staff(interaction.user)
+
+    if action == "claim":
+        if not staff:
+            return await deny(interaction, "Only staff can claim tickets.")
+        run("UPDATE tickets SET claimed_by=? WHERE id=?", interaction.user.id, tid)
+        return await interaction.response.send_message(embed=embed("🙋 Claimed", f"{interaction.user.mention} is handling this ticket."))
+
+    if action == "approve":
+        if not staff:
+            return await deny(interaction, "Only staff can approve teams.")
+        data = json.loads(t["data"] or "{}")
+        owner = g.get_member(t["user_id"])
+        if not owner:
+            return await deny(interaction, "The person who opened this ticket left the server.")
+        color = parse_color(data.get("color", "")) or discord.Color(TEAM_COLORS["Orange"])
+        result = await create_team(g, owner, data.get("name", "New Team")[:32], color, data.get("tag") or None,
+                                   interaction.user, data.get("color") or "Orange")
+        if isinstance(result, str):
+            return await deny(interaction, result)
+        return await interaction.response.send_message(embed=result)
+
+    if action == "unsuspend":
+        if not staff:
+            return await deny(interaction, "Only staff can lift suspensions.")
+        if not is_suspended(g.id, t["user_id"]):
+            return await deny(interaction, "They aren't suspended anymore.")
+        e = await lift_suspension(g, t["user_id"], interaction.user.mention, f"Appeal accepted (ticket #{tid})")
+        return await interaction.response.send_message(embed=e)
+
+    if action == "close":
+        if not staff and interaction.user.id != t["user_id"]:
+            return await deny(interaction, "You can't close this ticket.")
+        run("UPDATE tickets SET status='closed' WHERE id=?", tid)
+        await interaction.response.send_message(embed=embed("🔒 Closing", "This ticket will be deleted in 5 seconds.", COLOR_BAD))
+        ch = interaction.channel
+        lines = []
+        try:
+            async for m in ch.history(limit=500, oldest_first=True):
+                text = m.content or ""
+                for em in m.embeds:
+                    text += f" [embed: {em.title or ''} {em.description or ''}]"
+                lines.append(f"[{m.created_at:%Y-%m-%d %H:%M}] {m.author}: {text}")
+        except discord.HTTPException:
+            pass
+        emoji, label = TICKET_KINDS.get(t["kind"], ("🎫", "Ticket"))
+        file = discord.File(io.BytesIO("\n".join(lines).encode()), filename=f"ticket-{tid}.txt")
+        await modlog(g, embed(f"🔒 Ticket #{tid} closed", f"{label} by <@{t['user_id']}>\nClosed by {interaction.user.mention}"),
+                     file=file)
+        await asyncio.sleep(5)
+        try:
+            await ch.delete(reason=f"Ticket #{tid} closed")
+        except discord.HTTPException:
+            pass
+
+
+# ------------------------------ Panels ------------------------------------
+
+async def post_panels(guild: discord.Guild, only=None):
+    """Posts the button panels. only = set of keys to post, or None for all."""
+    def want(k):
+        return only is None or k in only
+
+    if want("verification") and chan(guild, "verification"):
+        await post(guild, "verification", embed("✅ Verify", "Click the button below to get access to the server."),
+                   view=buttons(("✅ Verify", "cw:verify:go", discord.ButtonStyle.success)))
+    if want("tickets") and chan(guild, "tickets"):
+        await post(guild, "tickets", embed("🎫 PBL Support",
+                                           "Need staff? Pick a button below and a private channel will open for you.\n\n"
+                                           "🆘 **General Help**: questions about anything\n"
+                                           "🚨 **Report a Player**: cheating, toxicity, rule breaking\n"
+                                           "⚖️ **Score Dispute**: a team war score is wrong\n"
+                                           "🎁 **Claim a Prize**: you won a giveaway"),
+                   view=buttons(("🆘 General Help", "cw:panel:help", discord.ButtonStyle.primary),
+                                ("🚨 Report a Player", "cw:panel:report", discord.ButtonStyle.danger),
+                                ("⚖️ Score Dispute", "cw:panel:dispute", discord.ButtonStyle.secondary),
+                                ("🎁 Claim a Prize", "cw:panel:prize", discord.ButtonStyle.success)))
+    if want("make_team") and chan(guild, "make_team"):
+        await post(guild, "make_team", embed("🏗️ Start Your Own Team",
+                                             "Want to own a team in PBL? Click below, fill in your team name, tag and color, "
+                                             "and staff will review it. Once approved you become the 👑 **Team Owner**."),
+                   view=buttons(("🏗️ Request a Team", "cw:panel:team", discord.ButtonStyle.success)))
+    if want("bail") and chan(guild, "bail"):
+        await post(guild, "bail", embed("💸 Suspension Appeals",
+                                        "Think your suspension was unfair, or you've learned your lesson? "
+                                        "Click below to appeal. A private channel opens with staff."),
+                   view=buttons(("💸 Appeal My Suspension", "cw:panel:bail", discord.ButtonStyle.primary)))
+    if want("suspension_rules") and chan(guild, "suspension_rules"):
+        await post(guild, "suspension_rules", embed(
+            "📕 Suspension Rules",
+            "**Toxicity / harassment**: 1 Day → 1 Week\n"
+            "**Leaving a team war early**: 1 Day\n"
+            "**No-showing a scheduled war**: 3 Days\n"
+            "**Fake score report**: 1 Week\n"
+            "**Cheating / exploiting / alts**: 1 Month → Permanent\n"
+            "**Ban evasion**: Permanent\n\n"
+            "While suspended you **can't** play team wars, join teams or enter giveaways.\n"
+            "Appeal in the bail channel.\n\n*Staff can change these any time.*", COLOR_BAD))
+
+
+# ------------------------------ Background --------------------------------
+
+@tasks.loop(seconds=60)
+async def background():
+    # suspensions that ran out
+    for s in q("SELECT * FROM suspensions WHERE active=1 AND ends_at IS NOT NULL AND ends_at <= ?", now()):
+        guild = bot.get_guild(s["guild_id"])
+        if guild:
+            await lift_suspension(guild, s["user_id"], "Time served", "Your suspension ran out.")
+        else:
+            run("UPDATE suspensions SET active=0 WHERE id=?", s["id"])
+    # giveaways that ended
+    for gw in q("SELECT * FROM giveaways WHERE ended=0 AND ends_at <= ?", now()):
+        await end_giveaway(gw)
+
+
+@background.before_loop
+async def _wait_ready():
+    await bot.wait_until_ready()
+
+
 # ---------------------- Button / menu handling ---------------------------
 
 
@@ -994,7 +1778,8 @@ async def on_interaction(interaction: discord.Interaction):
     parts = cid.split(":")
     try:
         handler = {"offer": on_offer, "war": on_war, "trade": on_trade,
-                   "played": on_played, "disband": on_disband}[parts[1]]
+                   "played": on_played, "disband": on_disband, "gw": on_giveaway,
+                   "ticket": on_ticket, "panel": on_panel, "verify": on_verify}[parts[1]]
         await handler(interaction, parts)
     except Exception as ex:  # keep the bot alive and tell the user
         print("Interaction error:", ex)
@@ -1030,6 +1815,8 @@ async def on_offer(interaction, parts):
         return
     if membership(g.id, interaction.user.id):
         return await deny(interaction, "You're already on a team.")
+    if is_suspended(g.id, interaction.user.id):
+        return await deny(interaction, "You're suspended, so you can't join a team right now.")
     if len(roster(c["id"])) >= cfg(g.id)["roster_limit"]:
         return await deny(interaction, "That team's roster is full now.")
     run("UPDATE offers SET status='accepted' WHERE id=?", o["id"])
@@ -1111,9 +1898,9 @@ async def on_played(interaction, parts):
         return await deny(interaction, "Only your team's leaders can set this.")
     picked = [int(v) for v in interaction.data.get("values", [])]
     on_crew = {p["user_id"] for p in roster(crew_id)}
-    bad = [u for u in picked if u not in on_crew]
+    bad = [u for u in picked if u not in on_crew or is_suspended(interaction.guild_id, u)]
     if bad:
-        return await deny(interaction, "Only pick players on your team: " + " ".join(f"<@{u}>" for u in bad))
+        return await deny(interaction, "Only pick players on your team who aren't suspended: " + " ".join(f"<@{u}>" for u in bad))
     run("DELETE FROM war_players WHERE war_id=? AND crew_id=?", wid, crew_id)
     for uid in picked:
         run("INSERT OR REPLACE INTO war_players VALUES (?,?,?)", wid, crew_id, uid)
