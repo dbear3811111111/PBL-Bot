@@ -1,6 +1,6 @@
 """
-Practical Basketball Crew Wars Bot
-A PCW / PW-style league bot: crews, rosters, crew wars, standings, stats,
+Practical Basketball Team Wars Bot
+A PCW / PW-style league bot: teams, rosters, team wars, standings, stats,
 free agency and trades.  discord.py 2.4+  |  SQLite storage.
 """
 import os
@@ -148,7 +148,7 @@ def is_staff(member: discord.Member) -> bool:
 
 
 def leader_crew(member: discord.Member):
-    """Crew row if the member is captain or co-captain, else None."""
+    """Team row if the member is captain or co-captain, else None."""
     m = membership(member.guild.id, member.id)
     if m and m["rank"] in ("captain", "co"):
         return crew_by_id(m["crew_id"])
@@ -246,11 +246,11 @@ async def setup_staff(interaction: discord.Interaction, role: discord.Role):
     await interaction.response.send_message(embed=embed("✅ Staff role set", role.mention, COLOR_GOOD))
 
 
-@setup.command(name="rosterlimit", description="Max players per crew")
+@setup.command(name="rosterlimit", description="Max players per team")
 async def setup_limit(interaction: discord.Interaction, limit: app_commands.Range[int, 2, 30]):
     cfg(interaction.guild_id)
     run("UPDATE config SET roster_limit=? WHERE guild_id=?", limit, interaction.guild_id)
-    await interaction.response.send_message(embed=embed("✅ Roster limit", f"Crews can now have **{limit}** players.", COLOR_GOOD))
+    await interaction.response.send_message(embed=embed("✅ Roster limit", f"Teams can now have **{limit}** players.", COLOR_GOOD))
 
 
 @setup.command(name="newseason", description="Start a new season (records reset, old seasons kept)")
@@ -260,7 +260,7 @@ async def setup_season(interaction: discord.Interaction):
     run("UPDATE config SET season=? WHERE guild_id=?", new, interaction.guild_id)
     run("UPDATE wars SET status='cancelled' WHERE guild_id=? AND status IN ('pending','accepted','reported','disputed')",
         interaction.guild_id)
-    e = embed(f"🏀 Season {new} has started!", "All crew records are back to 0-0. Good luck!")
+    e = embed(f"🏀 Season {new} has started!", "All team records are back to 0-0. Good luck!")
     await interaction.response.send_message(embed=e)
     await log(interaction.guild, "results_ch", e)
 
@@ -268,20 +268,20 @@ async def setup_season(interaction: discord.Interaction):
 bot.tree.add_command(setup)
 
 # ------------------------------- /crew -----------------------------------
-crew = app_commands.Group(name="crew", description="Crew commands")
+crew = app_commands.Group(name="team", description="Team commands")
 
 
-@crew.command(name="create", description="Create a crew (you become captain)")
+@crew.command(name="create", description="Create a team (you become captain)")
 async def crew_create(interaction: discord.Interaction, name: app_commands.Range[str, 2, 32],
                       tag: Optional[app_commands.Range[str, 1, 5]] = None):
     g = interaction.guild
     if membership(g.id, interaction.user.id):
-        return await interaction.response.send_message("You're already in a crew. Leave it first.", ephemeral=True)
+        return await interaction.response.send_message("You're already in a team. Leave it first.", ephemeral=True)
     if crew_by_name(g.id, name):
-        return await interaction.response.send_message("A crew with that name already exists.", ephemeral=True)
+        return await interaction.response.send_message("A team with that name already exists.", ephemeral=True)
     role_id = None
     try:
-        role = await g.create_role(name=name, mentionable=True, reason="Crew created")
+        role = await g.create_role(name=name, mentionable=True, reason="Team created")
         role_id = role.id
     except discord.HTTPException:
         pass
@@ -291,12 +291,12 @@ async def crew_create(interaction: discord.Interaction, name: app_commands.Range
     run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
     await give_role(g, interaction.user.id, role_id, True)
     c = crew_by_id(crew_id)
-    e = embed("🏀 Crew Created", f"**{crew_label(c)}**\nCaptain: {interaction.user.mention}", COLOR_GOOD)
+    e = embed("🏀 Team Created", f"**{crew_label(c)}**\nCaptain: {interaction.user.mention}", COLOR_GOOD)
     await interaction.response.send_message(embed=e)
     await log(g, "transactions_ch", e)
 
 
-@crew.command(name="info", description="Show a crew's roster and record")
+@crew.command(name="info", description="Show a team's roster and record")
 @app_commands.autocomplete(name=crew_autocomplete)
 async def crew_info(interaction: discord.Interaction, name: Optional[str] = None):
     g = interaction.guild
@@ -306,7 +306,7 @@ async def crew_info(interaction: discord.Interaction, name: Optional[str] = None
         m = membership(g.id, interaction.user.id)
         c = crew_by_id(m["crew_id"]) if m else None
     if not c:
-        return await interaction.response.send_message("Crew not found.", ephemeral=True)
+        return await interaction.response.send_message("Team not found.", ephemeral=True)
     season = cfg(g.id)["season"]
     w, l, pf, pa = crew_record(c["id"], season)
     icons = {"captain": "👑", "co": "⭐", "member": "•"}
@@ -319,16 +319,16 @@ async def crew_info(interaction: discord.Interaction, name: Optional[str] = None
     await interaction.response.send_message(embed=e)
 
 
-@crew.command(name="list", description="List all crews")
+@crew.command(name="list", description="List all teams")
 async def crew_list(interaction: discord.Interaction):
     rows = q("SELECT * FROM crews WHERE guild_id=? ORDER BY name", interaction.guild_id)
     if not rows:
-        return await interaction.response.send_message("No crews yet. Make one with `/crew create`.")
+        return await interaction.response.send_message("No teams yet. Make one with `/team create`.")
     text = "\n".join(f"• **{crew_label(c)}** — {len(roster(c['id']))} players" for c in rows)
-    await interaction.response.send_message(embed=embed("Crews", text[:4000]))
+    await interaction.response.send_message(embed=embed("Teams", text[:4000]))
 
 
-@crew.command(name="sign", description="Offer a player a spot on your crew")
+@crew.command(name="sign", description="Offer a player a spot on your team")
 async def crew_sign(interaction: discord.Interaction, player: discord.Member):
     g = interaction.guild
     c = leader_crew(interaction.user)
@@ -337,28 +337,28 @@ async def crew_sign(interaction: discord.Interaction, player: discord.Member):
     if player.bot:
         return await interaction.response.send_message("You can't sign a bot.", ephemeral=True)
     if membership(g.id, player.id):
-        return await interaction.response.send_message("That player is already on a crew.", ephemeral=True)
+        return await interaction.response.send_message("That player is already on a team.", ephemeral=True)
     if len(roster(c["id"])) >= cfg(g.id)["roster_limit"]:
         return await interaction.response.send_message("Your roster is full.", ephemeral=True)
     if q1("SELECT 1 FROM offers WHERE crew_id=? AND user_id=? AND status='pending'", c["id"], player.id):
         return await interaction.response.send_message("You already have a pending offer to that player.", ephemeral=True)
     oid = run("INSERT INTO offers (guild_id, crew_id, user_id, status) VALUES (?,?,?, 'pending')", g.id, c["id"], player.id)
-    e = embed("📨 Crew Offer", f"{player.mention}, **{crew_label(c)}** wants to sign you!\nOffered by {interaction.user.mention}")
+    e = embed("📨 Team Offer", f"{player.mention}, **{crew_label(c)}** wants to sign you!\nOffered by {interaction.user.mention}")
     await interaction.response.send_message(
         content=player.mention, embed=e,
         view=buttons(("Accept", f"cw:offer:yes:{oid}", discord.ButtonStyle.success),
                      ("Decline", f"cw:offer:no:{oid}", discord.ButtonStyle.danger)))
 
 
-@crew.command(name="release", description="Release a player from your crew")
+@crew.command(name="release", description="Release a player from your team")
 async def crew_release(interaction: discord.Interaction, player: discord.Member):
     g = interaction.guild
     c = leader_crew(interaction.user)
     m = membership(g.id, player.id)
     if not c or not m or m["crew_id"] != c["id"]:
-        return await interaction.response.send_message("That player isn't on a crew you lead.", ephemeral=True)
+        return await interaction.response.send_message("That player isn't on a team you lead.", ephemeral=True)
     if m["rank"] == "captain":
-        return await interaction.response.send_message("You can't release the captain. Use `/crew transfer` first.", ephemeral=True)
+        return await interaction.response.send_message("You can't release the captain. Use `/team transfer` first.", ephemeral=True)
     if m["rank"] == "co" and membership(g.id, interaction.user.id)["rank"] != "captain":
         return await interaction.response.send_message("Only the captain can release a co-captain.", ephemeral=True)
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", g.id, player.id)
@@ -368,18 +368,18 @@ async def crew_release(interaction: discord.Interaction, player: discord.Member)
     await log(g, "transactions_ch", e)
 
 
-@crew.command(name="leave", description="Leave your crew")
+@crew.command(name="leave", description="Leave your team")
 async def crew_leave(interaction: discord.Interaction):
     g = interaction.guild
     m = membership(g.id, interaction.user.id)
     if not m:
-        return await interaction.response.send_message("You're not on a crew.", ephemeral=True)
+        return await interaction.response.send_message("You're not on a team.", ephemeral=True)
     if m["rank"] == "captain":
-        return await interaction.response.send_message("Captains must `/crew transfer` or `/crew disband` first.", ephemeral=True)
+        return await interaction.response.send_message("Captains must `/team transfer` or `/team disband` first.", ephemeral=True)
     c = crew_by_id(m["crew_id"])
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
     await give_role(g, interaction.user.id, c["role_id"], False)
-    e = embed("🚪 Left Crew", f"{interaction.user.mention} left **{crew_label(c)}**.", COLOR_BAD)
+    e = embed("🚪 Left Team", f"{interaction.user.mention} left **{crew_label(c)}**.", COLOR_BAD)
     await interaction.response.send_message(embed=e)
     await log(g, "transactions_ch", e)
 
@@ -401,7 +401,7 @@ async def _set_rank(interaction, player, rank, title, verb):
     if not me or me["rank"] != "captain":
         return await interaction.response.send_message("Only the captain can do that.", ephemeral=True)
     if not them or them["crew_id"] != me["crew_id"] or them["rank"] == "captain":
-        return await interaction.response.send_message("That player isn't a regular member of your crew.", ephemeral=True)
+        return await interaction.response.send_message("That player isn't a regular member of your team.", ephemeral=True)
     run("UPDATE members SET rank=? WHERE guild_id=? AND user_id=?", rank, g.id, player.id)
     c = crew_by_id(me["crew_id"])
     e = embed(title, f"{player.mention} {verb} **{crew_label(c)}**.")
@@ -409,7 +409,7 @@ async def _set_rank(interaction, player, rank, title, verb):
     await log(g, "transactions_ch", e)
 
 
-@crew.command(name="transfer", description="Give captain to another crew member")
+@crew.command(name="transfer", description="Give captain to another team member")
 async def crew_transfer(interaction: discord.Interaction, player: discord.Member):
     g = interaction.guild
     me = membership(g.id, interaction.user.id)
@@ -417,7 +417,7 @@ async def crew_transfer(interaction: discord.Interaction, player: discord.Member
     if not me or me["rank"] != "captain":
         return await interaction.response.send_message("Only the captain can do that.", ephemeral=True)
     if not them or them["crew_id"] != me["crew_id"] or player.id == interaction.user.id:
-        return await interaction.response.send_message("That player isn't on your crew.", ephemeral=True)
+        return await interaction.response.send_message("That player isn't on your team.", ephemeral=True)
     run("UPDATE members SET rank='co' WHERE guild_id=? AND user_id=?", g.id, interaction.user.id)
     run("UPDATE members SET rank='captain' WHERE guild_id=? AND user_id=?", g.id, player.id)
     c = crew_by_id(me["crew_id"])
@@ -426,14 +426,14 @@ async def crew_transfer(interaction: discord.Interaction, player: discord.Member
     await log(g, "transactions_ch", e)
 
 
-@crew.command(name="disband", description="Delete your crew (captain only)")
+@crew.command(name="disband", description="Delete your team (captain only)")
 async def crew_disband(interaction: discord.Interaction):
     me = membership(interaction.guild_id, interaction.user.id)
     if not me or me["rank"] != "captain":
-        return await interaction.response.send_message("Only the captain can disband the crew.", ephemeral=True)
+        return await interaction.response.send_message("Only the captain can disband the team.", ephemeral=True)
     c = crew_by_id(me["crew_id"])
     await interaction.response.send_message(
-        embed=embed("⚠️ Disband crew?", f"This deletes **{crew_label(c)}** and frees every player. Are you sure?", COLOR_BAD),
+        embed=embed("⚠️ Disband team?", f"This deletes **{crew_label(c)}** and frees every player. Are you sure?", COLOR_BAD),
         view=buttons(("Yes, disband", f"cw:disband:{c['id']}", discord.ButtonStyle.danger)),
         ephemeral=True)
 
@@ -450,26 +450,26 @@ async def delete_crew(guild: discord.Guild, c):
     role = guild.get_role(c["role_id"]) if c["role_id"] else None
     if role:
         try:
-            await role.delete(reason="Crew disbanded")
+            await role.delete(reason="Team disbanded")
         except discord.HTTPException:
             pass
-    await log(guild, "transactions_ch", embed("💥 Crew Disbanded", f"**{crew_label(c)}** has been disbanded.", COLOR_BAD))
+    await log(guild, "transactions_ch", embed("💥 Team Disbanded", f"**{crew_label(c)}** has been disbanded.", COLOR_BAD))
 
 
 bot.tree.add_command(crew)
 
 # ------------------------------- /war ------------------------------------
-war = app_commands.Group(name="war", description="Crew war commands")
+war = app_commands.Group(name="war", description="Team war commands")
 
 
 def war_title(w):
     a, b = crew_by_id(w["crew_a"]), crew_by_id(w["crew_b"])
-    an = crew_label(a) if a else "Deleted crew"
-    bn = crew_label(b) if b else "Deleted crew"
+    an = crew_label(a) if a else "Deleted team"
+    bn = crew_label(b) if b else "Deleted team"
     return f"War #{w['id']} • {an} vs {bn} ({w['format']})"
 
 
-@war.command(name="challenge", description="Challenge another crew to a war")
+@war.command(name="challenge", description="Challenge another team to a war")
 @app_commands.autocomplete(opponent=crew_autocomplete)
 @app_commands.choices(format=[app_commands.Choice(name=f, value=f) for f in FORMATS])
 @app_commands.describe(when="When the war happens, e.g. 'Tonight 8pm EST'")
@@ -481,16 +481,16 @@ async def war_challenge(interaction: discord.Interaction, opponent: str,
         return await interaction.response.send_message("Only captains and co-captains can challenge.", ephemeral=True)
     opp = crew_by_name(g.id, opponent)
     if not opp or opp["id"] == mine["id"]:
-        return await interaction.response.send_message("Pick a different, existing crew.", ephemeral=True)
+        return await interaction.response.send_message("Pick a different, existing team.", ephemeral=True)
     size = FORMAT_SIZE[format.value]
     if len(roster(mine["id"])) < size:
-        return await interaction.response.send_message(f"Your crew needs at least {size} players for {format.value}.", ephemeral=True)
+        return await interaction.response.send_message(f"Your team needs at least {size} players for {format.value}.", ephemeral=True)
     wid = run("""INSERT INTO wars (guild_id, season, crew_a, crew_b, format, scheduled, status, created_at)
                  VALUES (?,?,?,?,?,?, 'pending', ?)""",
               g.id, cfg(g.id)["season"], mine["id"], opp["id"], format.value, when, int(time.time()))
     w = q1("SELECT * FROM wars WHERE id=?", wid)
     leaders = " ".join(f"<@{p['user_id']}>" for p in roster(opp["id"]) if p["rank"] in ("captain", "co"))
-    e = embed("⚔️ Crew War Challenge", f"**{war_title(w)}**\n🕒 {when}\n\n{crew_label(opp)} captains, accept or decline below.")
+    e = embed("⚔️ Team War Challenge", f"**{war_title(w)}**\n🕒 {when}\n\n{crew_label(opp)} captains, accept or decline below.")
     await interaction.response.send_message(
         content=leaders, embed=e,
         view=buttons(("Accept", f"cw:war:accept:{wid}", discord.ButtonStyle.success),
@@ -498,7 +498,7 @@ async def war_challenge(interaction: discord.Interaction, opponent: str,
 
 
 @war.command(name="report", description="Report the score of a war")
-@app_commands.describe(war_id="War number", your_score="Your crew's score", their_score="Opponent's score")
+@app_commands.describe(war_id="War number", your_score="Your team's score", their_score="Opponent's score")
 async def war_report(interaction: discord.Interaction, war_id: int,
                      your_score: app_commands.Range[int, 0, 999], their_score: app_commands.Range[int, 0, 999]):
     g = interaction.guild
@@ -515,12 +515,12 @@ async def war_report(interaction: discord.Interaction, war_id: int,
     other_id = w["crew_b"] if mine["id"] == w["crew_a"] else w["crew_a"]
     leaders = " ".join(f"<@{p['user_id']}>" for p in roster(other_id) if p["rank"] in ("captain", "co"))
     e = embed("📋 Score Reported", f"**{war_title(w)}**\nScore: **{sa} - {sb}**\nReported by {interaction.user.mention}\n\n"
-                                   f"Other crew's captain: confirm or dispute.")
+                                   f"Other team's captain: confirm or dispute.")
     await interaction.response.send_message(
         content=leaders, embed=e,
         view=buttons(("Confirm", f"cw:war:confirm:{war_id}", discord.ButtonStyle.success),
                      ("Dispute", f"cw:war:dispute:{war_id}", discord.ButtonStyle.danger)))
-    await interaction.followup.send("Pick who played for your crew (counts toward player stats):",
+    await interaction.followup.send("Pick who played for your team (counts toward player stats):",
                                     view=player_picker(war_id, mine["id"], FORMAT_SIZE[w["format"]]), ephemeral=True)
 
 
@@ -544,7 +544,7 @@ async def war_list(interaction: discord.Interaction):
     g = interaction.guild_id
     up = q("SELECT * FROM wars WHERE guild_id=? AND status IN ('pending','accepted','reported','disputed') ORDER BY id DESC LIMIT 10", g)
     done = q("SELECT * FROM wars WHERE guild_id=? AND status='confirmed' ORDER BY id DESC LIMIT 10", g)
-    e = embed("🏀 Crew Wars")
+    e = embed("🏀 Team Wars")
     e.add_field(name="Open", value="\n".join(f"`{w['status']}` {war_title(w)} — {w['scheduled']}" for w in up) or "None", inline=False)
     e.add_field(name="Recent Results", value="\n".join(f"{war_title(w)} — **{w['score_a']}-{w['score_b']}**" for w in done) or "None", inline=False)
     await interaction.response.send_message(embed=e)
@@ -555,7 +555,7 @@ bot.tree.add_command(war)
 # ------------------------- standings / stats -----------------------------
 
 
-@bot.tree.command(name="standings", description="Crew standings for this season")
+@bot.tree.command(name="standings", description="Team standings for this season")
 async def standings(interaction: discord.Interaction):
     season = cfg(interaction.guild_id)["season"]
     table = []
@@ -567,7 +567,7 @@ async def standings(interaction: discord.Interaction):
     for i, (w, _, diff, c, l, pf, pa) in enumerate(table[:25], 1):
         medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"`{i}.`")
         lines.append(f"{medal} **{crew_label(c)}** — {w}-{l}  (diff {diff:+})")
-    await interaction.response.send_message(embed=embed(f"🏆 Season {season} Standings", "\n".join(lines) or "No crews yet."))
+    await interaction.response.send_message(embed=embed(f"🏆 Season {season} Standings", "\n".join(lines) or "No teams yet."))
 
 
 @bot.tree.command(name="leaderboard", description="Top players by war wins this season")
@@ -595,7 +595,7 @@ async def stats(interaction: discord.Interaction, player: Optional[discord.Membe
         career_w, career_l = career_w + a, career_l + b
     e = embed(f"📊 {player.display_name}")
     e.set_thumbnail(url=player.display_avatar.url)
-    e.add_field(name="Crew", value=crew_label(c) if c else "Free Agent")
+    e.add_field(name="Team", value=crew_label(c) if c else "Free Agent")
     e.add_field(name=f"Season {season}", value=f"{w}-{l}")
     e.add_field(name="Career", value=f"{career_w}-{career_l}")
     await interaction.response.send_message(embed=e)
@@ -610,7 +610,7 @@ fa = app_commands.Group(name="fa", description="Free agency")
 async def fa_join(interaction: discord.Interaction, note: Optional[app_commands.Range[str, 0, 200]] = None):
     g = interaction.guild
     if membership(g.id, interaction.user.id):
-        return await interaction.response.send_message("You're on a crew already.", ephemeral=True)
+        return await interaction.response.send_message("You're on a team already.", ephemeral=True)
     run("INSERT OR REPLACE INTO free_agents VALUES (?,?,?,?)", g.id, interaction.user.id, note or "", int(time.time()))
     e = embed("🆓 New Free Agent", f"{interaction.user.mention}\n{note or ''}")
     await interaction.response.send_message(embed=e)
@@ -635,16 +635,16 @@ bot.tree.add_command(fa)
 # ------------------------------- /trade ----------------------------------
 
 
-@bot.tree.command(name="trade", description="Propose a 1-for-1 player trade with another crew")
-@app_commands.describe(give="Player from your crew", receive="Player you want from their crew")
+@bot.tree.command(name="trade", description="Propose a 1-for-1 player trade with another team")
+@app_commands.describe(give="Player from your team", receive="Player you want from their team")
 async def trade(interaction: discord.Interaction, give: discord.Member, receive: discord.Member):
     g = interaction.guild
     mine = leader_crew(interaction.user)
     mg, mr = membership(g.id, give.id), membership(g.id, receive.id)
     if not mine or not mg or mg["crew_id"] != mine["id"]:
-        return await interaction.response.send_message("`give` must be on the crew you lead.", ephemeral=True)
+        return await interaction.response.send_message("`give` must be on the team you lead.", ephemeral=True)
     if not mr or mr["crew_id"] == mine["id"]:
-        return await interaction.response.send_message("`receive` must be on a different crew.", ephemeral=True)
+        return await interaction.response.send_message("`receive` must be on a different team.", ephemeral=True)
     if mg["rank"] == "captain" or mr["rank"] == "captain":
         return await interaction.response.send_message("Captains can't be traded.", ephemeral=True)
     other = crew_by_id(mr["crew_id"])
@@ -684,28 +684,28 @@ async def admin_setresult(interaction: discord.Interaction, war_id: int,
     await log(interaction.guild, "results_ch", e)
 
 
-@admin.command(name="deletecrew", description="Force-delete a crew")
+@admin.command(name="deleteteam", description="Force-delete a team")
 @app_commands.autocomplete(name=crew_autocomplete)
 async def admin_deletecrew(interaction: discord.Interaction, name: str):
     if not await staff_only(interaction):
         return
     c = crew_by_name(interaction.guild_id, name)
     if not c:
-        return await interaction.response.send_message("Crew not found.", ephemeral=True)
+        return await interaction.response.send_message("Team not found.", ephemeral=True)
     await interaction.response.defer()
     await delete_crew(interaction.guild, c)
     await interaction.followup.send(f"Deleted **{crew_label(c)}**.")
 
 
-@admin.command(name="removeplayer", description="Remove a player from their crew")
+@admin.command(name="removeplayer", description="Remove a player from their team")
 async def admin_removeplayer(interaction: discord.Interaction, player: discord.Member):
     if not await staff_only(interaction):
         return
     m = membership(interaction.guild_id, player.id)
     if not m:
-        return await interaction.response.send_message("They're not on a crew.", ephemeral=True)
+        return await interaction.response.send_message("They're not on a team.", ephemeral=True)
     if m["rank"] == "captain":
-        return await interaction.response.send_message("That's the captain — use `/admin deletecrew` or have them transfer.", ephemeral=True)
+        return await interaction.response.send_message("That's the captain — use `/admin deleteteam` or have them transfer.", ephemeral=True)
     c = crew_by_id(m["crew_id"])
     run("DELETE FROM members WHERE guild_id=? AND user_id=?", interaction.guild_id, player.id)
     await give_role(interaction.guild, player.id, c["role_id"], False)
@@ -759,9 +759,9 @@ async def on_offer(interaction, parts):
         run("UPDATE offers SET status='declined' WHERE id=?", o["id"])
         return await close(interaction, embed("Offer Declined", f"{interaction.user.mention} declined the offer.", COLOR_BAD))
     if membership(g.id, interaction.user.id):
-        return await deny(interaction, "You're already on a crew.")
+        return await deny(interaction, "You're already on a team.")
     if len(roster(c["id"])) >= cfg(g.id)["roster_limit"]:
-        return await deny(interaction, "That crew's roster is full now.")
+        return await deny(interaction, "That team's roster is full now.")
     run("UPDATE offers SET status='accepted' WHERE id=?", o["id"])
     run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", g.id, interaction.user.id)
     run("INSERT INTO members VALUES (?,?,?, 'member')", g.id, interaction.user.id, c["id"])
@@ -784,7 +784,7 @@ async def on_war(interaction, parts):
         if w["status"] != "pending":
             return await deny(interaction, "This challenge is no longer pending.")
         if not mine or mine["id"] != w["crew_b"]:
-            return await deny(interaction, "Only the challenged crew's captains can answer.")
+            return await deny(interaction, "Only the challenged team's captains can answer.")
         if action == "decline":
             run("UPDATE wars SET status='declined' WHERE id=?", w["id"])
             return await close(interaction, embed("❌ Challenge Declined", war_title(w), COLOR_BAD))
@@ -799,7 +799,7 @@ async def on_war(interaction, parts):
             return await deny(interaction, "This score isn't waiting for confirmation.")
         other = w["crew_b"] if w["reported_by"] == w["crew_a"] else w["crew_a"]
         if not mine or mine["id"] != other:
-            return await deny(interaction, "Only the other crew's captains can confirm or dispute.")
+            return await deny(interaction, "Only the other team's captains can confirm or dispute.")
         if action == "dispute":
             run("UPDATE wars SET status='disputed' WHERE id=?", w["id"])
             staff = cfg(g.id)["staff_role"]
@@ -816,7 +816,7 @@ async def on_war(interaction, parts):
                                     f"Winner: **{crew_label(winner)}**", COLOR_GOOD)
         await close(interaction, e)
         await log(g, "results_ch", e)
-        await interaction.followup.send("Pick who played for your crew (counts toward player stats):",
+        await interaction.followup.send("Pick who played for your team (counts toward player stats):",
                                         view=player_picker(w["id"], mine["id"], FORMAT_SIZE[w["format"]]), ephemeral=True)
 
 
@@ -825,12 +825,12 @@ async def on_played(interaction, parts):
     wid, crew_id = int(wid), int(crew_id)
     mine = leader_crew(interaction.user)
     if not mine or mine["id"] != crew_id:
-        return await deny(interaction, "Only your crew's captains can set this.")
+        return await deny(interaction, "Only your team's captains can set this.")
     picked = [int(v) for v in interaction.data.get("values", [])]
     on_crew = {p["user_id"] for p in roster(crew_id)}
     bad = [u for u in picked if u not in on_crew]
     if bad:
-        return await deny(interaction, "Only pick players on your crew: " + " ".join(f"<@{u}>" for u in bad))
+        return await deny(interaction, "Only pick players on your team: " + " ".join(f"<@{u}>" for u in bad))
     run("DELETE FROM war_players WHERE war_id=? AND crew_id=?", wid, crew_id)
     for uid in picked:
         run("INSERT OR REPLACE INTO war_players VALUES (?,?,?)", wid, crew_id, uid)
@@ -845,7 +845,7 @@ async def on_trade(interaction, parts):
         return await deny(interaction, "This trade is no longer active.")
     mine = leader_crew(interaction.user)
     if not mine or mine["id"] != t["crew_b"]:
-        return await deny(interaction, "Only the other crew's captains can answer.")
+        return await deny(interaction, "Only the other team's captains can answer.")
     if choice == "no":
         run("UPDATE trades SET status='declined' WHERE id=?", t["id"])
         return await close(interaction, embed("Trade Declined", "", COLOR_BAD))
@@ -853,7 +853,7 @@ async def on_trade(interaction, parts):
     mg, mr = membership(g.id, t["give_user"]), membership(g.id, t["get_user"])
     if not mg or not mr or mg["crew_id"] != t["crew_a"] or mr["crew_id"] != t["crew_b"]:
         run("UPDATE trades SET status='void' WHERE id=?", t["id"])
-        return await close(interaction, embed("Trade Void", "One of the players has changed crews.", COLOR_BAD))
+        return await close(interaction, embed("Trade Void", "One of the players has changed teams.", COLOR_BAD))
     a, b = crew_by_id(t["crew_a"]), crew_by_id(t["crew_b"])
     run("UPDATE members SET crew_id=?, rank='member' WHERE guild_id=? AND user_id=?", b["id"], g.id, t["give_user"])
     run("UPDATE members SET crew_id=?, rank='member' WHERE guild_id=? AND user_id=?", a["id"], g.id, t["get_user"])
@@ -871,7 +871,7 @@ async def on_disband(interaction, parts):
     c = crew_by_id(int(parts[2]))
     me = membership(interaction.guild_id, interaction.user.id)
     if not c or not me or me["crew_id"] != c["id"] or me["rank"] != "captain":
-        return await deny(interaction, "You can't disband that crew.")
+        return await deny(interaction, "You can't disband that team.")
     await interaction.response.edit_message(content="Disbanding…", embed=None, view=None)
     await delete_crew(interaction.guild, c)
 
