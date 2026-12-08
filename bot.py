@@ -214,7 +214,7 @@ COMMAND_LEVEL = {
     "suspend": 3, "unsuspend": 3, "clearoffenses": 3, "admin deleteteam": 3, "admin rosterlock": 3,
     "playoffs start": 3, "playoffs cancel": 3,
     # Admin
-    "purge": 4, "forcereverify": 4,  # every /setup command is admin too (see GatedGroup)
+    "purge": 4, "forcereverify": 4, "admin giverole": 4,  # every /setup command is admin too (see GatedGroup)
 }
 
 
@@ -1559,6 +1559,86 @@ async def admin_removeplayer(interaction: discord.Interaction, player: discord.M
     e = embed("🛠️ Removed by Staff", f"{player.mention} removed from **{crew_label(c)}**.", COLOR_BAD)
     await interaction.response.send_message(embed=e)
     await log(interaction.guild, "transactions_ch", e)
+
+
+@admin.command(name="giverole", description="Give (or remove) a role for everyone, or for everyone on one team")
+@app_commands.describe(role="The role to give or remove",
+                       team="Only people on this team (leave empty to do everyone in the server)",
+                       action="Give the role or take it away (default: give)")
+@app_commands.choices(action=[app_commands.Choice(name="Give", value="give"),
+                              app_commands.Choice(name="Remove", value="remove")])
+@app_commands.autocomplete(team=crew_autocomplete)
+async def admin_giverole(interaction: discord.Interaction, role: discord.Role, team: Optional[str] = None,
+                         action: Optional[app_commands.Choice[str]] = None):
+    g = interaction.guild
+    giving = (action.value if action else "give") == "give"
+
+    # ---- safety checks ----
+    if role.is_default():
+        return await interaction.response.send_message("You can't use @everyone for this.", ephemeral=True)
+    if role.managed:
+        return await interaction.response.send_message("That role is managed by a bot or integration, so it can't be handed out.", ephemeral=True)
+    if role >= g.me.top_role:
+        return await interaction.response.send_message(
+            f"I can't manage {role.mention} because it's above my highest role. Drag my bot role above it in Server Settings → Roles.",
+            ephemeral=True)
+    if interaction.user.id != g.owner_id and role >= interaction.user.top_role:
+        return await interaction.response.send_message("You can only hand out roles that are below your own highest role.", ephemeral=True)
+
+    c = None
+    if team:
+        c = crew_by_name(g.id, team)
+        if not c:
+            return await interaction.response.send_message("Team not found.", ephemeral=True)
+
+    await interaction.response.defer()
+
+    # ---- who gets it ----
+    if c:
+        members = [m for m in (g.get_member(r["user_id"]) for r in roster(c["id"])) if m]
+        scope = f"everyone on **{crew_label(c)}**"
+    else:
+        if not g.chunked:
+            await g.chunk()
+        members = [m for m in g.members if not m.bot]
+        scope = "everyone in the server"
+
+    if giving:
+        todo = [m for m in members if role not in m.roles]
+    else:
+        todo = [m for m in members if role in m.roles]
+    skipped = len(members) - len(todo)
+
+    if not todo:
+        return await interaction.followup.send(
+            f"Nothing to do. {len(members)} member(s) already " + ("have" if giving else "don't have") + f" {role.mention}.")
+
+    if len(todo) > 50:
+        await interaction.followup.send(f"Working on it… {len(todo)} members to update. This can take a few minutes.")
+
+    # ---- do it ----
+    done = failed = 0
+    reason = f"/admin giverole by {interaction.user} ({interaction.user.id})"
+    for m in todo:
+        try:
+            await (m.add_roles(role, reason=reason) if giving else m.remove_roles(role, reason=reason))
+            done += 1
+        except discord.HTTPException:
+            failed += 1
+
+    verb = "given to" if giving else "removed from"
+    lines = [f"{role.mention} {verb} **{done}** member(s) ({scope})."]
+    if skipped:
+        lines.append(f"Skipped {skipped} who " + ("already had it." if giving else "didn't have it."))
+    if failed:
+        lines.append(f"⚠️ Failed for {failed} member(s) (usually their top role is above mine).")
+    e = embed("🎭 Role " + ("Given" if giving else "Removed"), "\n".join(lines), COLOR_GOOD if not failed else COLOR_MAIN)
+    try:
+        await interaction.followup.send(embed=e)
+    except discord.HTTPException:  # the 15 minute interaction window ran out on a big server
+        if interaction.channel:
+            await interaction.channel.send(embed=e)
+    await modlog(g, e)
 
 
 bot.tree.add_command(admin)
