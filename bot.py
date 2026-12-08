@@ -1593,7 +1593,10 @@ def offense_count(guild_id, user_id, offense=None):
 CLEAR_DEFAULTS = {1: 5, 2: 10, 3: 15, 4: 20, "all": 20}
 
 
-def clear_price(guild_id, n) -> float:
+def clear_price(guild_id, n, have=None) -> float:
+    """Price to clear n offenses. Clearing "all" costs the same as clearing however many they have."""
+    if n == "all":
+        n = min(max(have or 4, 1), 4)
     custom = sget_text(guild_id, f"clear_{n}")
     return float(custom) if custom else float(CLEAR_DEFAULTS[n])
 
@@ -2492,7 +2495,7 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
     if kind == "clearoff":
         n = data.get("clear", "all")
         e.add_field(name="Offenses", value=f"Has **{offense_count(g.id, user.id)}/{OFFENSE_LIMIT}** • Wants to clear **{n}** "
-                                           f"for **${clear_price(g.id, 'all' if n == 'all' else int(n)):.2f}**", inline=False)
+                                           f"for **${clear_price(g.id, 'all' if n == 'all' else int(n), offense_count(g.id, user.id)):.2f}**", inline=False)
         e.add_field(name="Staff", value=f"Check **{cashtag(g.id)}** for the payment, then click Clear Offenses.", inline=False)
         items.append(("🧹 Clear Offenses", f"cw:ticket:clearoff:{tid}", discord.ButtonStyle.success))
     items.append(("🔒 Close", f"cw:ticket:close:{tid}", discord.ButtonStyle.danger))
@@ -2511,9 +2514,9 @@ async def on_panel(interaction: discord.Interaction, parts):
         if not have:
             return await deny(interaction, "You don't have any offenses to clear 😇")
         tag = cashtag(interaction.guild_id)
-        opts = [n for n in (1, 2, 3, 4) if n < have] + ["all"]
-        lines = "\n".join(f"• Clear **{'all ' + str(have) if n == 'all' else n}** offense{'s' if n == 'all' or n > 1 else ''}: "
-                           f"**${clear_price(interaction.guild_id, n):.2f}**" for n in opts)
+        opts = [n for n in (1, 2, 3) if n < have] + ["all"]
+        lines = "\n".join(f"• Clear **{'all ' + str(have) if n == 'all' else n}** offense{'s' if (have if n == 'all' else n) > 1 else ''}: "
+                           f"**${clear_price(interaction.guild_id, n, have):.2f}**" for n in opts)
         e = embed("🧹 Clear Your Offenses", f"You have **{have}/{OFFENSE_LIMIT}** offenses. Clearing them means future "
                                            f"punishments start lower and you're further from a ban.\n\n{lines}\n\n"
                                            f"**1.** Send the amount to **{tag}** on Cash App with your Discord name "
@@ -2650,7 +2653,7 @@ def panel_specs(guild):
                   "💸 **Appeal**: think it was unfair? Tell staff why.\n"
                   "🧹 **Clear Offenses**: wipe offenses off your record so you're further from a ban.\n\n"
                   "__Clear offenses__\n" + " • ".join(f"{n} for ${clear_price(guild.id, n):g}" for n in (1, 2, 3, 4))
-                  + f" • all for ${clear_price(guild.id, 'all'):g}\n\n"
+                  + "\n\n"
                   "__Bail prices__\n" + bail_price_list(guild.id)),
             buttons(("💵 Pay Bail", "cw:panel:bailinfo", discord.ButtonStyle.success),
                     ("🧹 Clear Offenses", "cw:panel:clearinfo", discord.ButtonStyle.secondary),
