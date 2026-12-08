@@ -2241,7 +2241,8 @@ class VerifyModal(discord.ui.Modal, title="✅ Verify with Roblox"):
             g.id, member.id, acct["id"], acct["name"], acct.get("displayName") or acct["name"], now())
         await interaction.followup.send(
             embed=embed("🏀 Last step: pick your position",
-                        f"Roblox account found: **{acct['name']}** ✅\n\nNow pick the position you play. "
+                        f"Roblox account found: **{acct['name']}** ✅\n\nNow pick **every position you play** "
+                        f"(you can pick more than one). "
                         f"You'll get into the server right after.", COLOR_GOOD),
             view=position_picker("verify"), ephemeral=True)
 
@@ -2259,25 +2260,37 @@ def position_role_name(code):
     return f"{code} • {POSITIONS[code][0]}"
 
 
-def player_position(guild_id, user_id):
+def player_positions(guild_id, user_id):
+    """List like ['PG', 'SG'] in court order."""
     r = q1("SELECT pos FROM positions WHERE guild_id=? AND user_id=?", guild_id, user_id)
-    return r["pos"] if r else None
+    picked = set((r["pos"] or "").split(",")) if r else set()
+    return [c for c in POSITIONS if c in picked]
+
+
+def player_position(guild_id, user_id):
+    """Short text like 'PG/SG', or None."""
+    return "/".join(player_positions(guild_id, user_id)) or None
+
+
+def positions_long(codes):
+    return ", ".join(f"{c} — {POSITIONS[c][0]}" for c in codes)
 
 
 def position_picker(mode: str) -> discord.ui.View:
     v = discord.ui.View(timeout=None)
     v.add_item(discord.ui.Select(
-        custom_id=f"cw:pos:{mode}", placeholder="Pick your position", min_values=1, max_values=1,
+        custom_id=f"cw:pos:{mode}", placeholder="Pick every position you play", min_values=1, max_values=len(POSITIONS),
         options=[discord.SelectOption(label=f"{code} — {name}", value=code) for code, (name, _) in POSITIONS.items()]))
     return v
 
 
-async def set_position(guild: discord.Guild, member: discord.Member, code: str):
-    """Saves the position and gives the matching role, removing any other position role."""
-    run("INSERT OR REPLACE INTO positions VALUES (?,?,?)", guild.id, member.id, code)
+async def set_position(guild: discord.Guild, member: discord.Member, codes):
+    """Saves the positions and gives the matching roles, removing any they didn't pick."""
+    codes = [c for c in POSITIONS if c in set(codes)]
+    run("INSERT OR REPLACE INTO positions VALUES (?,?,?)", guild.id, member.id, ",".join(codes))
     for c, (name, color) in POSITIONS.items():
         role = discord.utils.get(guild.roles, name=position_role_name(c))
-        if c == code and not role:
+        if c in codes and not role:
             try:
                 role = await guild.create_role(name=position_role_name(c), color=color, reason="Position role")
             except discord.HTTPException:
@@ -2285,9 +2298,9 @@ async def set_position(guild: discord.Guild, member: discord.Member, code: str):
         if not role:
             continue
         try:
-            if c == code and role not in member.roles:
+            if c in codes and role not in member.roles:
                 await member.add_roles(role, reason="Picked position")
-            elif c != code and role in member.roles:
+            elif c not in codes and role in member.roles:
                 await member.remove_roles(role, reason="Changed position")
         except discord.HTTPException:
             pass
@@ -2295,14 +2308,16 @@ async def set_position(guild: discord.Guild, member: discord.Member, code: str):
 
 async def on_position(interaction: discord.Interaction, parts):
     mode = parts[2]
-    code = (interaction.data.get("values") or [None])[0]
-    if code not in POSITIONS:
-        return await deny(interaction, "Pick a position from the list.")
+    codes = [c for c in POSITIONS if c in set(interaction.data.get("values") or [])]
+    if not codes:
+        return await deny(interaction, "Pick at least one position from the list.")
+    code = "/".join(codes)
     g, member = interaction.guild, interaction.user
-    await set_position(g, member, code)
+    await set_position(g, member, codes)
     if mode != "verify":
         return await interaction.response.edit_message(
-            content=f"✅ Your position is now **{code} — {POSITIONS[code][0]}**.", embed=None, view=None)
+            content=f"✅ Your position{'s are' if len(codes) > 1 else ' is'} now **{positions_long(codes)}**.",
+            embed=None, view=None)
     link = q1("SELECT * FROM roblox_links WHERE guild_id=? AND user_id=?", g.id, member.id)
     role = g.get_role(cfg(g.id)["verified_role"] or 0)
     if not link or not role:
@@ -2324,15 +2339,15 @@ async def on_position(interaction: discord.Interaction, parts):
                                         f"https://www.roblox.com/users/{link['roblox_id']}/profile", COLOR_GOOD))
     await interaction.response.edit_message(
         content=None, view=None,
-        embed=embed("✅ You're in!", f"Verified as **{link['username']}** playing **{code} — {POSITIONS[code][0]}**.\n"
+        embed=embed("✅ You're in!", f"Verified as **{link['username']}** playing **{positions_long(codes)}**.\n"
                                     f"Welcome to PBL 🏀", COLOR_GOOD))
 
 
-@bot.tree.command(name="position", description="Change your basketball position")
+@bot.tree.command(name="position", description="Change the positions you play")
 async def position_cmd(interaction: discord.Interaction):
-    cur = player_position(interaction.guild_id, interaction.user.id)
+    cur = player_positions(interaction.guild_id, interaction.user.id)
     await interaction.response.send_message(
-        f"Your position: **{cur + ' — ' + POSITIONS[cur][0] if cur else 'not set'}**. Pick a new one:",
+        f"Your positions: **{positions_long(cur) if cur else 'not set'}**. Pick every position you play:",
         view=position_picker("change"), ephemeral=True)
 
 
@@ -2806,7 +2821,7 @@ def panel_specs(guild):
             embed("✅ Verify to Join PBL",
                   "To see the rest of the server, verify with your **Roblox username**.\n\n"
                   "1️⃣ Click **Verify** below\n2️⃣ Type your Roblox **username** (not display name)\n"
-                  "3️⃣ Pick your position: PG, SG, SF, PF or C\n"
+                  "3️⃣ Pick your positions: PG, SG, SF, PF and/or C\n"
                   "4️⃣ You get the ✅ Verified role and your nickname becomes **Name (@RobloxName)**\n\n"
                   "*One Roblox account per person. Alts aren't allowed.*", COLOR_GOOD),
             buttons(("✅ Verify", "cw:verify:go", discord.ButtonStyle.success))),
@@ -3546,8 +3561,8 @@ async def player_card(interaction: discord.Interaction, player: discord.Member):
                 if c else "Free Agent")
     e.add_field(name=f"Season {season}", value=f"**{w}-{l}**\nWin %: {pct}")
     e.add_field(name="Career", value=f"**{cw_}-{cl_}**\nWin %: {cpct}")
-    pos = player_position(g, player.id)
-    e.add_field(name="Position", value=f"**{pos}** — {POSITIONS[pos][0]}" if pos else "Not set")
+    pos = player_positions(g, player.id)
+    e.add_field(name="Position" + ("s" if len(pos) > 1 else ""), value=f"**{'/'.join(pos)}**" if pos else "Not set")
     e.add_field(name="Games Played", value=str(cw_ + cl_))
     e.add_field(name="Level", value=f"🏅 {level}")
     e.add_field(name="Warnings", value=f"{len(active_warnings(g, player.id))}/{WARN_LIMIT}")
