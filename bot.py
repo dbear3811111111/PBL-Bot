@@ -79,7 +79,7 @@ db.executescript(
 )
 db.commit()
 for col in ("owner_role", "coach_role", "captain_role", "fa_role", "player_role", "verified_role", "suspended_role",
-            "unverified_role"):
+            "unverified_role", "banned_role"):
     try:
         db.execute(f"ALTER TABLE config ADD COLUMN {col} INTEGER")
     except sqlite3.OperationalError:
@@ -545,6 +545,7 @@ ROLES = [  # (config key, name, colour)
     ("verified_role", "✅ Verified", discord.Color.from_rgb(61, 220, 132)),
     ("suspended_role", "🚫 Suspended", discord.Color.from_rgb(60, 60, 60)),
     ("unverified_role", "❓ Unverified", discord.Color.from_rgb(120, 120, 120)),
+    ("banned_role", "⛔ Banned", discord.Color.from_rgb(40, 0, 0)),
 ]
 KEY_BY_NAME = {
     "👋・welcome": "welcome", "📜・rules": "rules", "✅・verification": "verification",
@@ -675,6 +676,7 @@ async def setup_quick(interaction: discord.Interaction):
                   "**Free agency:** `/fa join` `/fa leave` `/fa list` `/trade`")
         await created["🤖・cmds"].send(embed=e)
 
+    await apply_ban_lock(g, roles["banned_role"])
     panel_report = await post_panels(g)
     await refresh_team_list(g)
 
@@ -816,6 +818,29 @@ async def setup_unverified(interaction: discord.Interaction):
         f"❓ Gave **Unverified** to **{added}** people and removed it from **{removed}** who are verified."
         + (f"\n⚠️ Couldn't change **{failed}**. Move my role above theirs." if failed else "")
         + "\n\nFrom now on, new members get it when they join and lose it when they verify.", ephemeral=True)
+
+
+
+@setup.command(name="banlock", description="Make the ⛔ Banned role and hide every channel from it except bail")
+async def setup_banlock(interaction: discord.Interaction):
+    g = interaction.guild
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        role = await banned_role(g, create=True)
+    except discord.HTTPException:
+        return await interaction.followup.send("I couldn't make the ⛔ Banned role. Give me Manage Roles.", ephemeral=True)
+    n = await apply_ban_lock(g, role)
+    # anyone already serving a ban gets the role now
+    given = 0
+    for s_ in q("SELECT * FROM suspensions WHERE guild_id=? AND active=1 AND ends_at IS NULL", g.id):
+        if g.get_member(s_["user_id"]):
+            await set_banned(g, s_["user_id"], True)
+            given += 1
+    bail = chan(g, "bail")
+    await interaction.followup.send(
+        f"⛔ {role.mention} is locked out of **{n}** categories."
+        + (f" They can still read {bail.mention} to pay bail or appeal." if bail else " ⚠️ I couldn't find the bail channel.")
+        + (f"\nGave the role to **{given}** people who were already banned." if given else ""), ephemeral=True)
 
 
 bot.tree.add_command(setup)
@@ -1625,6 +1650,69 @@ async def clearoffenses_cmd(interaction: discord.Interaction, player: discord.Me
     await modlog(interaction.guild, e)
 
 
+async def banned_role(guild: discord.Guild, create=False):
+    rid = cfg(guild.id)["banned_role"]
+    role = guild.get_role(rid) if rid else discord.utils.get(guild.roles, name="⛔ Banned")
+    if not role and create:
+        role = await guild.create_role(name="⛔ Banned", color=discord.Color.from_rgb(40, 0, 0), hoist=False,
+                                       reason="Ban role")
+    if role:
+        run("UPDATE config SET banned_role=? WHERE guild_id=?", role.id, guild.id)
+    return role
+
+
+async def apply_ban_lock(guild: discord.Guild, role: discord.Role) -> int:
+    """⛔ Banned can't see or type anywhere, except reading the bail channel (to pay or appeal).
+    Their own ticket channels still work because tickets give the person access directly."""
+    bail = chan(guild, "bail")
+    changed = 0
+    for cat in guild.categories:
+        if cat.name == "🎫 ┃ OPEN TICKETS":
+            continue
+        try:
+            await cat.set_permissions(role, view_channel=False, send_messages=False, connect=False, add_reactions=False,
+                                      reason="Ban lock")
+            changed += 1
+        except discord.HTTPException:
+            pass
+    for ch in guild.channels:
+        if isinstance(ch, discord.CategoryChannel) or (ch.category and ch.category.name == "🎫 ┃ OPEN TICKETS"):
+            continue
+        if ch.category is None or not ch.permissions_synced:
+            try:
+                await ch.set_permissions(role, view_channel=False, send_messages=False, connect=False, reason="Ban lock")
+            except discord.HTTPException:
+                pass
+    if bail:
+        try:
+            await bail.set_permissions(role, view_channel=True, read_message_history=True, send_messages=False,
+                                       add_reactions=False, reason="Banned people can still pay bail or appeal")
+        except discord.HTTPException:
+            pass
+    return changed
+
+
+async def set_banned(guild: discord.Guild, user_id: int, on: bool):
+    """Gives or takes ⛔ Banned. Banning also takes ✅ Verified away, because Discord lets any role that
+    allows a channel win over a role that hides it. Unbanning gives Verified back if they linked Roblox."""
+    member = guild.get_member(user_id)
+    role = await banned_role(guild)
+    if not member or not role:
+        return
+    verified = guild.get_role(cfg(guild.id)["verified_role"] or 0)
+    try:
+        if on:
+            await member.add_roles(role, reason="Banned")
+            if verified and verified in member.roles:
+                await member.remove_roles(verified, reason="Banned")
+        else:
+            await member.remove_roles(role, reason="Unbanned")
+            if verified and q1("SELECT 1 FROM roblox_links WHERE guild_id=? AND user_id=?", guild.id, user_id):
+                await member.add_roles(verified, reason="Unbanned, was verified before")
+    except discord.HTTPException:
+        pass
+
+
 async def apply_suspension(guild: discord.Guild, member: discord.Member, offense: str, tier: Optional[str],
                            reason: str, mod: discord.abc.User):
     """Suspends someone for an offense. Picks the tier from how many times they've done it before,
@@ -1647,6 +1735,8 @@ async def apply_suspension(guild: discord.Guild, member: discord.Member, offense
               "VALUES (?,?,?,?,?,?,?,?,?)", guild.id, member.id, reason, mod.id, now(), ends, tier, offense, price)
     run("UPDATE offers SET status='void' WHERE guild_id=? AND user_id=? AND status='pending'", guild.id, member.id)
     await set_suspended_role(guild, member.id, True)
+    if tier == "Ban":
+        await set_banned(guild, member.id, True)
     until = f"<t:{ends}:F> (<t:{ends}:R>)" if ends else "**Never (ban)**"
     title = f"⛔ BANNED — Offense {total}/{OFFENSE_LIMIT}" if tier == "Ban" else f"🚫 Suspension #{sid} — Offense {total}/{OFFENSE_LIMIT}"
     e = embed(title, f"**Player:** {member.mention}\n**Offense:** {offense_label(offense)}\n**Punishment:** {tier}\n"
@@ -1730,6 +1820,7 @@ async def offenses_cmd(interaction: discord.Interaction, player: Optional[discor
 async def lift_suspension(guild: discord.Guild, user_id: int, by: str, reason: str):
     run("UPDATE suspensions SET active=0 WHERE guild_id=? AND user_id=? AND active=1", guild.id, user_id)
     await set_suspended_role(guild, user_id, False)
+    await set_banned(guild, user_id, False)
     e = embed("✅ Suspension Lifted", f"**Player:** <@{user_id}>\n**By:** {by}\n**Reason:** {reason}", COLOR_GOOD)
     await post(guild, "suspensions", e)
     await modlog(guild, e)
@@ -2300,6 +2391,12 @@ def is_verified(member: discord.Member) -> bool:
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    s_ = is_suspended(member.guild.id, member.id)
+    if s_:  # left and came back while suspended/banned: put the roles back
+        await set_suspended_role(member.guild, member.id, True)
+        if susp_length(s_) == "Ban":
+            await set_banned(member.guild, member.id, True)
+            return
     if not member.bot and not is_verified(member):
         role = await unverified_role(member.guild)
         if role:
