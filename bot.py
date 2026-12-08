@@ -1530,6 +1530,13 @@ async def roblox_lookup(username: str):
         return "error"
 
 
+def verified_nick(member: discord.Member, roblox_name: str) -> str:
+    """'DiscordName (@RobloxName)', trimmed to Discord's 32 character nickname limit."""
+    base = member.global_name or member.name  # their Discord display name, not an old server nickname
+    tail = f" (@{roblox_name})"
+    return (base[:max(1, 32 - len(tail))] + tail)[:32]
+
+
 class VerifyModal(discord.ui.Modal, title="✅ Verify with Roblox"):
     username = discord.ui.TextInput(label="Your Roblox username", min_length=3, max_length=20,
                                     placeholder="e.g. Builderman")
@@ -1561,7 +1568,7 @@ class VerifyModal(discord.ui.Modal, title="✅ Verify with Roblox"):
             return await interaction.followup.send("I couldn't give you the role. Ask staff to move my role higher.",
                                                    ephemeral=True)
         try:
-            await member.edit(nick=acct["name"][:32], reason="Roblox verification")
+            await member.edit(nick=verified_nick(member, acct["name"]), reason="Roblox verification")
         except discord.HTTPException:
             pass  # can't rename the server owner or people above the bot
         e = embed("✅ Verified", f"{member.mention} verified as **{acct['name']}**\n"
@@ -1886,7 +1893,7 @@ def panel_specs():
             embed("✅ Verify to Join PBL",
                   "To see the rest of the server, verify with your **Roblox username**.\n\n"
                   "1️⃣ Click **Verify** below\n2️⃣ Type your Roblox **username** (not display name)\n"
-                  "3️⃣ You get the ✅ Verified role and your nickname becomes your Roblox name\n\n"
+                  "3️⃣ You get the ✅ Verified role and your nickname becomes **Name (@RobloxName)**\n\n"
                   "*One Roblox account per person. Alts aren't allowed.*", COLOR_GOOD),
             buttons(("✅ Verify", "cw:verify:go", discord.ButtonStyle.success))),
         "tickets": (
