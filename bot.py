@@ -1,5 +1,5 @@
 """
-Practical Basketball Team Wars Bot
+Practical Team Wars (PTW) Bot
 A PCW / PW-style league bot: teams, rosters, team wars, standings, stats,
 free agency and trades.  discord.py 2.4+  |  SQLite storage.
 """
@@ -236,7 +236,7 @@ def staff_level(member: discord.Member) -> int:
     staff_role = cfg(member.guild.id)["staff_role"]
     if staff_role in mine and best < 2 and not q1("SELECT 1 FROM role_levels WHERE guild_id=? AND role_id=?",
                                                     member.guild.id, staff_role):
-        best = 2  # PBL Staff counts as Staff unless you sorted it yourself
+        best = 2  # PTW Staff counts as Staff unless you sorted it yourself
     return best
 
 
@@ -388,9 +388,9 @@ async def sync_ranks(guild: discord.Guild, user_id: int):
             remove.append(role)
     try:
         if add:
-            await member.add_roles(*add, reason="PBL rank sync")
+            await member.add_roles(*add, reason="PTW rank sync")
         if remove:
-            await member.remove_roles(*remove, reason="PBL rank sync")
+            await member.remove_roles(*remove, reason="PTW rank sync")
     except discord.HTTPException:
         pass
 
@@ -416,7 +416,7 @@ def player_picker(war_id: int, crew_id: int, size: int) -> discord.ui.View:
 # --------------------------------------------------------------------------
 intents = discord.Intents.default()
 intents.members = True
-class PBLTree(app_commands.CommandTree):
+class PTWTree(app_commands.CommandTree):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         cmd = interaction.command
         if cmd is None or interaction.guild is None:
@@ -428,7 +428,7 @@ class PBLTree(app_commands.CommandTree):
         return True
 
 
-bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=PBLTree)
+bot = commands.Bot(command_prefix="!", intents=intents, tree_cls=PTWTree)
 
 
 @bot.event
@@ -493,12 +493,12 @@ async def setup_season(interaction: discord.Interaction):
 # "cfg" = which bot log this channel is used for.
 LAYOUT = [
     ("📌 ┃ WELCOME", [
-        ("👋・welcome", "ro", None, "Welcome to the Practical Basketball League!"),
+        ("👋・welcome", "ro", None, "Welcome to Practical Team Wars!"),
         ("📜・rules", "ro", None, "Server and league rules. Read before you play."),
         ("✅・verification", "rw", None, "Verify to get access to the server."),
     ]),
     ("📢 ┃ IMPORTANT", [
-        ("📢・announcements", "ro", None, "Official PBL announcements."),
+        ("📢・announcements", "ro", None, "Official PTW announcements."),
         ("🔄・updates", "ro", None, "Server and bot updates."),
         ("📊・polls", "ro", None, "Vote on league decisions."),
         ("🎉・events", "ro", None, "Tournaments and events."),
@@ -537,7 +537,7 @@ LAYOUT = [
 ]
 VOICE = ("🔊 ┃ VOICE", ["🔊 Lobby", "🎮 Gaming", "⚔️ Team War 1", "⚔️ Team War 2"])
 ROLES = [  # (config key, name, colour)
-    ("staff_role", "🛡️ PBL Staff", discord.Color.from_rgb(242, 201, 76)),
+    ("staff_role", "🛡️ PTW Staff", discord.Color.from_rgb(242, 201, 76)),
     ("owner_role", "👑 Team Owner", discord.Color.from_rgb(240, 33, 58)),
     ("coach_role", "📋 Head Coach", discord.Color.from_rgb(255, 122, 26)),
     ("captain_role", "⭐ Captain", discord.Color.from_rgb(77, 163, 255)),
@@ -565,21 +565,31 @@ STAFF_PERMS = discord.Permissions(manage_messages=True, moderate_members=True, m
                                   move_members=True, manage_nicknames=True)
 
 
+LEGACY_ROLE_NAMES = {"🛡️ PTW Staff": "🛡️ PBL Staff"}  # pre-rebrand names, renamed in place
+
+
 async def _get_or_make_role(guild, name, color, perms=None):
     role = discord.utils.get(guild.roles, name=name)
+    if not role and name in LEGACY_ROLE_NAMES:
+        role = discord.utils.get(guild.roles, name=LEGACY_ROLE_NAMES[name])
+        if role:
+            try:
+                await role.edit(name=name, reason="PTW rebrand")
+            except discord.HTTPException:
+                pass
     if role:
         if perms and not perms.is_subset(role.permissions):
             try:
-                await role.edit(permissions=role.permissions | perms, reason="PBL quick setup: staff permissions")
+                await role.edit(permissions=role.permissions | perms, reason="PTW quick setup: staff permissions")
             except discord.HTTPException:
                 pass
         return role, False
     return await guild.create_role(name=name, color=color, hoist=True, mentionable=True,
                                    permissions=perms or discord.Permissions.none(),
-                                   reason="PBL quick setup"), True
+                                   reason="PTW quick setup"), True
 
 
-@setup.command(name="quick", description="Build every PBL channel, category and role in one go")
+@setup.command(name="quick", description="Build every PTW channel, category and role in one go")
 async def setup_quick(interaction: discord.Interaction):
     g = interaction.guild
     me = g.me
@@ -615,12 +625,12 @@ async def setup_quick(interaction: discord.Interaction):
     for cat_name, channels in LAYOUT:
         cat = discord.utils.get(g.categories, name=cat_name)
         if not cat:
-            cat = await g.create_category(cat_name, reason="PBL quick setup")
+            cat = await g.create_category(cat_name, reason="PTW quick setup")
         for ch_name, mode, cfg_key, topic in channels:
             ch = discord.utils.get(cat.text_channels, name=ch_name)
             if not ch:
                 ch = await g.create_text_channel(ch_name, category=cat, topic=topic,
-                                                 overwrites=perms[mode], reason="PBL quick setup")
+                                                 overwrites=perms[mode], reason="PTW quick setup")
                 made_channels += 1
                 created[ch_name] = ch
             if cfg_key:
@@ -631,26 +641,26 @@ async def setup_quick(interaction: discord.Interaction):
         if cat_name != "🚫 ┃ SUSPENSIONS":
             try:
                 await cat.set_permissions(roles["suspended_role"], send_messages=False, add_reactions=False,
-                                          create_public_threads=False, reason="PBL quick setup")
+                                          create_public_threads=False, reason="PTW quick setup")
                 for ch in cat.text_channels:
                     if ch.permissions_synced is False:
                         await ch.set_permissions(roles["suspended_role"], send_messages=False, add_reactions=False)
             except discord.HTTPException:
                 pass
 
-    vcat = discord.utils.get(g.categories, name=VOICE[0]) or await g.create_category(VOICE[0], reason="PBL quick setup")
+    vcat = discord.utils.get(g.categories, name=VOICE[0]) or await g.create_category(VOICE[0], reason="PTW quick setup")
     try:
-        await vcat.set_permissions(roles["suspended_role"], connect=False, speak=False, reason="PBL quick setup")
+        await vcat.set_permissions(roles["suspended_role"], connect=False, speak=False, reason="PTW quick setup")
     except discord.HTTPException:
         pass
     for vc in VOICE[1]:
         if not discord.utils.get(vcat.voice_channels, name=vc):
-            await g.create_voice_channel(vc, category=vcat, reason="PBL quick setup")
+            await g.create_voice_channel(vc, category=vcat, reason="PTW quick setup")
             made_channels += 1
 
     # Starter posts, only in channels made just now
     if "👋・welcome" in created:
-        e = embed("🏀 Welcome to the Practical Basketball League!",
+        e = embed("🏀 Welcome to Practical Team Wars!",
                   "The home of competitive **Practical Basketball** team wars.\n\n"
                   "**Getting started**\n"
                   "📜 Read the rules\n"
@@ -660,7 +670,7 @@ async def setup_quick(interaction: discord.Interaction):
                   "Good luck and have fun! 🎄")
         await created["👋・welcome"].send(embed=e)
     if "📜・rules" in created:
-        e = embed("📜 PBL Rules",
+        e = embed("📜 PTW Rules",
                   "**1.** Be respectful. No harassment, slurs or hate.\n"
                   "**2.** No cheating, exploiting or alt accounts in team wars.\n"
                   "**3.** Report scores honestly. Fake scores mean strikes.\n"
@@ -719,7 +729,7 @@ AUTO_SORT = {
     "community admin": "admin", "president": "admin",
     "senior authority": "higher_staff", "server manager": "higher_staff", "enforcement lead": "higher_staff",
     "head mod": "higher_staff",
-    "senior mod": "staff", "moderator": "staff", "🛡️ pbl staff": "staff", "pbl staff": "staff",
+    "senior mod": "staff", "moderator": "staff", "🛡️ pbl staff": "staff", "pbl staff": "staff", "🛡️ ptw staff": "staff", "ptw staff": "staff",
     "trial moderator": "lower_staff",
 }
 
@@ -2237,7 +2247,7 @@ async def refresh_team_list(guild: discord.Guild):
     text = "\n".join(lines) or "No teams yet."
     if len(text) > 4000:
         text = text[:3990] + "\n…"
-    e = embed(f"📋 PBL Teams ({len(lines)})", text)
+    e = embed(f"📋 PTW Teams ({len(lines)})", text)
     e.set_footer(text="Updates automatically")
     e.timestamp = discord.utils.utcnow()
     mid = sget(guild.id, "team_list_msg")
@@ -2422,7 +2432,7 @@ async def on_position(interaction: discord.Interaction, parts):
     await interaction.response.edit_message(
         content=None, view=None,
         embed=embed("✅ You're in!", f"Verified as **{link['username']}** playing **{positions_long(codes)}**.\n"
-                                    f"Welcome to PBL 🏀", COLOR_GOOD))
+                                    f"Welcome to PTW 🏀", COLOR_GOOD))
 
 
 @bot.tree.command(name="position", description="Change the positions you play")
@@ -2588,8 +2598,8 @@ async def on_member_join(member: discord.Member):
         return
     verify = chan(member.guild, "verification")
     rules = chan(member.guild, "rules")
-    e = embed(f"👋 Welcome to PBL, {member.display_name}!",
-              f"Hey {member.mention}, welcome to the **Practical Basketball League**!\n\n"
+    e = embed(f"👋 Welcome to PTW, {member.display_name}!",
+              f"Hey {member.mention}, welcome to **Practical Team Wars**!\n\n"
               + (f"📜 Read the rules in {rules.mention}\n" if rules else "")
               + (f"✅ Verify in {verify.mention}\n" if verify else "")
               + f"🆓 Run `/fa join` to get on a team\n\nYou're member **#{member.guild.member_count}** 🏀")
@@ -2900,7 +2910,7 @@ def panel_specs(guild):
     """key -> (embed, view) for every button panel."""
     return {
         "verification": (
-            embed("✅ Verify to Join PBL",
+            embed("✅ Verify to Join PTW",
                   "To see the rest of the server, verify with your **Roblox username**.\n\n"
                   "1️⃣ Click **Verify** below\n2️⃣ Type your Roblox **username** (not display name)\n"
                   "3️⃣ Pick your positions: PG, SG, SF, PF and/or C\n"
@@ -2908,7 +2918,7 @@ def panel_specs(guild):
                   "*One Roblox account per person. Alts aren't allowed.*", COLOR_GOOD),
             buttons(("✅ Verify", "cw:verify:go", discord.ButtonStyle.success))),
         "tickets": (
-            embed("🎫 PBL Support",
+            embed("🎫 PTW Support",
                   "Need staff? Pick a button below and a private channel will open for you.\n\n"
                   "🆘 **General Help**: questions about anything\n"
                   "🚨 **Report a Player**: cheating, toxicity, rule breaking\n"
@@ -2920,7 +2930,7 @@ def panel_specs(guild):
                     ("🎁 Claim a Prize", "cw:panel:prize", discord.ButtonStyle.success))),
         "make_team": (
             embed("🏗️ Start Your Own Team",
-                  "Want to own a team in PBL? Click below, fill in your team name, tag and color, "
+                  "Want to own a team in PTW? Click below, fill in your team name, tag and color, "
                   "and staff will review it. Once approved you become the 👑 **Team Owner**."),
             buttons(("🏗️ Request a Team", "cw:panel:team", discord.ButtonStyle.success))),
         "bail": (
@@ -2957,7 +2967,7 @@ PANEL_LABEL = {"verification": "✅ verification", "tickets": "🎫 tickets", "m
 
 
 def command_guide() -> discord.Embed:
-    e = embed("🤖 PBL Bot Commands", "Everything you can use. Type `/` and the command name.")
+    e = embed("🤖 PTW Bot Commands", "Everything you can use. Type `/` and the command name.")
     e.add_field(name="🏀 Teams", inline=False, value=
                 "`/team info` roster & record • `/team list` all teams • `/h2h` head-to-head\n"
                 "**Team leaders:** `/team sign` `/team release` `/lfg`\n"
@@ -2976,7 +2986,7 @@ def command_guide() -> discord.Embed:
     e.add_field(name="🚫 Discipline", inline=False, value=
                 "`/offenses` your record • `/warnings` your warnings • `/suspensions` who's suspended\n"
                 "Pay bail, clear offenses or appeal in the bail channel • get help in the tickets channel")
-    e.set_footer(text="PBL Bot • Staff commands are in the staff guide")
+    e.set_footer(text="PTW Bot • Staff commands are in the staff guide")
     return e
 
 
@@ -3700,7 +3710,7 @@ async def player_card(interaction: discord.Interaction, player: discord.Member):
     e.add_field(name="Warnings", value=f"{len(active_warnings(g, player.id))}/{WARN_LIMIT}")
     thumb = await roblox_headshot(rb["roblox_id"]) if rb else None
     e.set_thumbnail(url=thumb or player.display_avatar.url)
-    e.set_footer(text="PBL Player Card")
+    e.set_footer(text="PTW Player Card")
     await interaction.followup.send(embed=e)
 
 
