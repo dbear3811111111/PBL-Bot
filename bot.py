@@ -1,7 +1,7 @@
 """
 Practical Team Wars (PTW) Bot
 A PCW / PW-style league bot: teams, rosters, team wars, standings, stats,
-free agency and trades.  discord.py 2.4+  |  SQLite storage.
+free agency and trades.  discord.py 2.6+  |  SQLite storage.
 """
 import asyncio
 import io
@@ -873,12 +873,15 @@ TEAM_COLORS = {
 
 @crew.command(name="create", description="Create a team (staff only)")
 @app_commands.describe(owner="Who will own the team", name="Team name", color="Team color (used for the team's role and embeds)",
-                       hex="Or type your own color as a hex code, like #FF7A1A", tag="Short tag, like BAL")
-@app_commands.choices(color=[app_commands.Choice(name=n, value=n) for n in TEAM_COLORS])
+                       hex="Or type your own color as a hex code, like #FF7A1A", tag="Short tag, like BAL", color2="Optional second gradient color", hex2="Optional custom second hex color")
+@app_commands.choices(color=[app_commands.Choice(name=n, value=n) for n in TEAM_COLORS],
+                      color2=[app_commands.Choice(name=n, value=n) for n in TEAM_COLORS])
 async def crew_create(interaction: discord.Interaction, owner: discord.Member, name: app_commands.Range[str, 2, 32],
                       color: app_commands.Choice[str],
                       hex: Optional[app_commands.Range[str, 3, 7]] = None,
-                      tag: Optional[app_commands.Range[str, 1, 5]] = None):
+                      tag: Optional[app_commands.Range[str, 1, 5]] = None,
+                      color2: Optional[app_commands.Choice[str]] = None,
+                      hex2: Optional[app_commands.Range[str, 3, 7]] = None):
     if not is_staff(interaction.user):
         return await interaction.response.send_message(
             "Only staff can make teams. Ask in the make-a-team channel and staff will set it up for you.", ephemeral=True)
@@ -887,11 +890,17 @@ async def crew_create(interaction: discord.Interaction, owner: discord.Member, n
         team_color = parse_color(hex)
         if team_color is None:
             return await interaction.response.send_message("That hex code isn't valid. Try something like `#FF7A1A`.", ephemeral=True)
-    result = await create_team(interaction.guild, owner, name, team_color, tag, interaction.user,
-                               color.name if not hex else hex.upper())
+    second = parse_color(hex2 or color2.value) if (hex2 or color2) else None
+    if (hex2 or color2) and second is None:
+        return await interaction.response.send_message("Invalid second color.", ephemeral=True)
+    label = color.name if not hex else hex.upper()
+    if second is not None:
+        label += " → " + (hex2.upper() if hex2 else color2.name)
+    await interaction.response.defer(thinking=True)
+    result = await create_team(interaction.guild, owner, name, team_color, tag, interaction.user, label, second)
     if isinstance(result, str):
-        return await interaction.response.send_message(result, ephemeral=True)
-    await interaction.response.send_message(embed=result)
+        return await interaction.followup.send(result, ephemeral=True)
+    await interaction.followup.send(embed=result)
 
 
 def parse_color(text: str):
@@ -922,7 +931,7 @@ async def place_team_role(g: discord.Guild, role: discord.Role):
 
 
 async def create_team(g: discord.Guild, owner: discord.Member, name: str, team_color: discord.Color,
-                      tag: Optional[str], made_by: discord.abc.User, color_label: str):
+                      tag: Optional[str], made_by: discord.abc.User, color_label: str, second_color: Optional[discord.Color] = None):
     """Makes the team. Returns the announcement embed, or an error message string."""
     if owner.bot:
         return "A bot can't own a team."
@@ -932,13 +941,19 @@ async def create_team(g: discord.Guild, owner: discord.Member, name: str, team_c
         return f"{owner.mention} is suspended and can't own a team."
     if crew_by_name(g.id, name):
         return "A team with that name already exists."
+    if second_color is not None:
+        if "ENHANCED_ROLE_COLORS" not in g.features:
+            return "Enable Enhanced Role Styles in Server Boosts before creating a gradient team."
+        if discord.version_info < (2, 6):
+            return "Gradient roles require discord.py 2.6 or newer."
     role_id = None
     try:
-        role = await g.create_role(name=name, color=team_color, hoist=True, mentionable=True, reason="Team created")
+        extra = {"secondary_colour": second_color} if second_color is not None else {}
+        role = await g.create_role(name=name, color=team_color, hoist=True, mentionable=True, reason="Team created", **extra)
         role_id = role.id
         await place_team_role(g, role)
     except discord.HTTPException:
-        pass
+        return "Could not create the team role. Check Manage Roles and server boost perks."
     crew_id = run("INSERT INTO crews (guild_id, name, tag, role_id, created_at) VALUES (?,?,?,?,?)",
                   g.id, name, tag.upper()[:5] if tag else None, role_id, int(time.time()))
     run("INSERT INTO members VALUES (?,?,?, 'captain')", g.id, owner.id, crew_id)
@@ -2702,6 +2717,7 @@ class TicketModal(discord.ui.Modal):
             "prize": [("details", "Which giveaway did you win?", True)],
             "team": [("name", "Team name", False), ("tag", "Short tag (up to 5 letters, optional)", False),
                      ("color", "Team color (like Orange, Navy, or #FF7A1A)", False),
+                     ("color2", "Second gradient color (optional)", False),
                      ("details", "Anything else staff should know?", True)],
             "bail": [("details", "Why should your suspension be lifted?", True)],
             "clearoff": [("cashapp", "Your Cash App $cashtag or name", False),
@@ -2714,7 +2730,7 @@ class TicketModal(discord.ui.Modal):
         for key, label, long in spec:
             item = discord.ui.TextInput(label=label[:45], style=discord.TextStyle.paragraph if long else discord.TextStyle.short,
                                         max_length=1000 if long else 50,
-                                        required=not ((kind == "team" and key in ("tag", "details"))
+                                        required=not ((kind == "team" and key in ("tag", "details", "color2"))
                                                       or (kind in ("bailpay", "clearoff") and key == "details")))
             self.fields[key] = item
             self.add_item(item)
@@ -2758,7 +2774,7 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
     ch = await g.create_text_channel(name, category=cat, overwrites=ow, topic=f"{label} ticket for {user} (#{tid})",
                                      reason="Ticket opened")
     run("UPDATE tickets SET channel_id=? WHERE id=?", ch.id, tid)
-    pretty = {"details": "Details", "who": "Reported player", "war": "War #", "name": "Team name", "tag": "Tag", "color": "Color",
+    pretty = {"details": "Details", "who": "Reported player", "war": "War #", "name": "Team name", "tag": "Tag", "color": "Color", "color2": "Second color",
               "cashapp": "Cash App", "amount": "Amount sent", "clear": "Offenses to clear"}
     e = embed(f"{emoji} {label} — Ticket #{tid}", f"Opened by {user.mention}\nStaff will be with you soon.")
     for k, v in data.items():
@@ -2852,12 +2868,18 @@ async def on_ticket(interaction: discord.Interaction, parts):
         owner = g.get_member(t["user_id"])
         if not owner:
             return await deny(interaction, "The person who opened this ticket left the server.")
-        color = parse_color(data.get("color", "")) or discord.Color(TEAM_COLORS["Orange"])
+        color = parse_color(data.get("color", ""))
+        second_text = data.get("color2", "").strip()
+        second = parse_color(second_text) if second_text else None
+        if color is None or (second_text and second is None):
+            return await deny(interaction, "Invalid team color. Use a named color or hex code.")
+        label = data["color"] + (" → " + second_text if second_text else "")
+        await interaction.response.defer(thinking=True)
         result = await create_team(g, owner, data.get("name", "New Team")[:32], color, data.get("tag") or None,
-                                   interaction.user, data.get("color") or "Orange")
+                                   interaction.user, label, second)
         if isinstance(result, str):
-            return await deny(interaction, result)
-        return await interaction.response.send_message(embed=result)
+            return await interaction.followup.send(result, ephemeral=True)
+        return await interaction.followup.send(embed=result)
 
     if action == "clearoff":
         if not has_level(interaction.user, 3):
@@ -2930,7 +2952,7 @@ def panel_specs(guild):
                     ("🎁 Claim a Prize", "cw:panel:prize", discord.ButtonStyle.success))),
         "make_team": (
             embed("🏗️ Start Your Own Team",
-                  "Want to own a team in PTW? Click below, fill in your team name, tag and color, "
+                  "Want to own a team in PTW? Click below, fill in your team name, tag and one or two colors, "
                   "and staff will review it. Once approved you become the 👑 **Team Owner**."),
             buttons(("🏗️ Request a Team", "cw:panel:team", discord.ButtonStyle.success))),
         "bail": (
