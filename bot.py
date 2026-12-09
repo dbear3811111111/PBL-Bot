@@ -361,6 +361,36 @@ async def give_role(guild: discord.Guild, user_id: int, role_id: Optional[int], 
         pass
 
 
+def reconcile_fa(member):
+    gid, uid = member.guild.id, member.id
+    eligible = (not member.bot and is_verified(member)
+                and not membership(gid, uid) and not is_suspended(gid, uid))
+    listed = q1("SELECT 1 FROM free_agents WHERE guild_id=? AND user_id=?", gid, uid)
+    if eligible and not listed:
+        run("INSERT OR IGNORE INTO free_agents VALUES (?,?,?,?)", gid, uid, "", int(time.time()))
+    elif listed and not eligible:
+        run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", gid, uid)
+    return eligible
+
+
+async def reconcile_guild_fa(guild):
+    c = cfg(guild.id)
+    if not guild.get_role(c["verified_role"] or 0) or not guild.get_role(c["fa_role"] or 0):
+        return
+    role = guild.get_role(c["fa_role"])
+    for member in guild.members:
+        if member.bot:
+            continue
+        eligible = reconcile_fa(member)
+        try:
+            if eligible and role not in member.roles:
+                await member.add_roles(role, reason="Automatic free agent sync")
+            elif not eligible and role in member.roles:
+                await member.remove_roles(role, reason="Automatic free agent sync")
+        except discord.HTTPException as exc:
+            print(f"Free agent role sync failed: {exc}")
+
+
 async def sync_ranks(guild: discord.Guild, user_id: int):
     """Give the member the league-wide role that matches their spot (Team Owner, Head Coach,
     Captain, Player or Free Agent) and take away the others. Roles come from /setup quick."""
@@ -369,7 +399,7 @@ async def sync_ranks(guild: discord.Guild, user_id: int):
     if not member:
         return
     m = membership(guild.id, user_id)
-    is_fa = q1("SELECT 1 FROM free_agents WHERE guild_id=? AND user_id=?", guild.id, user_id)
+    is_fa = reconcile_fa(member)
     want = {
         "owner_role": bool(m and m["rank"] == "captain"),
         "coach_role": bool(m and m["rank"] == "coach"),
@@ -1399,6 +1429,8 @@ fa = app_commands.Group(name="fa", description="Free agency")
 @app_commands.describe(note="Position, playstyle, availability, etc.")
 async def fa_join(interaction: discord.Interaction, note: Optional[app_commands.Range[str, 0, 200]] = None):
     g = interaction.guild
+    if not is_verified(interaction.user):
+        return await interaction.response.send_message("Verify first.", ephemeral=True)
     if membership(g.id, interaction.user.id):
         return await interaction.response.send_message("You're on a team already.", ephemeral=True)
     if is_suspended(g.id, interaction.user.id):
@@ -1414,9 +1446,8 @@ async def fa_join(interaction: discord.Interaction, note: Optional[app_commands.
 
 @fa.command(name="leave", description="Remove yourself from the free agent list")
 async def fa_leave(interaction: discord.Interaction):
-    run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", interaction.guild_id, interaction.user.id)
     await sync_ranks(interaction.guild, interaction.user.id)
-    await interaction.response.send_message("You're off the free agent list.", ephemeral=True)
+    await interaction.response.send_message("Verified players without a team are automatically free agents until signed.", ephemeral=True)
 
 
 @fa.command(name="list", description="See all free agents")
@@ -1507,8 +1538,8 @@ async def admin_fa_join(interaction: discord.Interaction, player: discord.Member
     if not await staff_only(interaction):
         return
     g = interaction.guild
-    if player.bot:
-        return await interaction.response.send_message("A bot can't be a free agent.", ephemeral=True)
+    if player.bot or not is_verified(player):
+        return await interaction.response.send_message("Only verified human players can be free agents.", ephemeral=True)
     if membership(g.id, player.id):
         return await interaction.response.send_message(f"{player.mention} is on a team. Release them first.", ephemeral=True)
     if is_suspended(g.id, player.id):
@@ -1530,6 +1561,8 @@ async def admin_fa_remove(interaction: discord.Interaction, player: discord.Memb
     if not await staff_only(interaction):
         return
     g = interaction.guild
+    if is_verified(player) and not membership(g.id, player.id) and not is_suspended(g.id, player.id):
+        return await interaction.response.send_message("Verified unsigned players are automatically free agents until signed.", ephemeral=True)
     if not q1("SELECT 1 FROM free_agents WHERE guild_id=? AND user_id=?", g.id, player.id):
         return await interaction.response.send_message(f"{player.mention} isn't a free agent.", ephemeral=True)
     run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", g.id, player.id)
@@ -2599,6 +2632,17 @@ async def unverified_role(guild: discord.Guild, create=False):
 def is_verified(member: discord.Member) -> bool:
     rid = cfg(member.guild.id)["verified_role"]
     return bool(rid and any(r.id == rid for r in member.roles))
+
+
+@bot.event
+async def on_member_update(before, after):
+    if before.roles != after.roles and is_verified(before) != is_verified(after):
+        await sync_ranks(after.guild, after.id)
+
+
+@bot.event
+async def on_member_remove(member):
+    run("DELETE FROM free_agents WHERE guild_id=? AND user_id=?", member.guild.id, member.id)
 
 
 @bot.event
@@ -4082,6 +4126,8 @@ async def background():
     for gw in q("SELECT * FROM giveaways WHERE ended=0 AND ends_at <= ?", now()):
         await end_giveaway(gw)
     await background_extra()
+    for guild in bot.guilds:
+        await reconcile_guild_fa(guild)
 
 
 @background.before_loop
