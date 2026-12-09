@@ -1198,10 +1198,18 @@ async def war_challenge(interaction: discord.Interaction, opponent: str,
                  VALUES (?,?,?,?,?,?, 'pending', ?)""",
               g.id, cfg(g.id)["season"], mine["id"], opp["id"], format.value, when, int(time.time()))
     w = q1("SELECT * FROM wars WHERE id=?", wid)
-    leaders = " ".join(f"<@{p['user_id']}>" for p in roster(opp["id"]) if p["rank"] in LEADER_RANKS)
+    team_role = g.get_role(opp["role_id"]) if opp["role_id"] else None
+    if team_role and not team_role.is_default() and (team_role.mentionable or interaction.channel.permissions_for(g.me).mention_everyone):
+        target = team_role.mention
+        mentions = discord.AllowedMentions(everyone=False, roles=[team_role], users=False, replied_user=False)
+    else:
+        # If the role is missing or cannot be pinged, notify the opposing roster directly.
+        players = [discord.Object(id=p["user_id"]) for p in roster(opp["id"])]
+        target = " ".join(p.mention if hasattr(p, "mention") else f"<@{p.id}>" for p in players)
+        mentions = discord.AllowedMentions(everyone=False, roles=False, users=players, replied_user=False)
     e = embed("⚔️ Team War Challenge", f"**{war_title(w)}**\n🕒 {when}\n\n{crew_label(opp)} leaders, accept or decline below.")
     await interaction.response.send_message(
-        content=leaders, embed=e,
+        content=target, embed=e, allowed_mentions=mentions,
         view=buttons(("Accept", f"cw:war:accept:{wid}", discord.ButtonStyle.success),
                      ("Decline", f"cw:war:decline:{wid}", discord.ButtonStyle.danger)))
 
