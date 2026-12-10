@@ -3872,15 +3872,27 @@ content_setup_active: set[int] = set()
 
 
 async def build_creator_channels(guild):
+    creator = next((role for role in guild.roles if role.name.strip().casefold() == "content creator"), None)
+    if creator is None:
+        raise ValueError("Create the Content Creator role before running /content setup.")
+
+    def creator_overwrites(discussion=False):
+        return {
+            guild.default_role: discord.PermissionOverwrite(view_channel=False),
+            creator: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=discussion, attach_files=discussion, embed_links=discussion, create_public_threads=False, create_private_threads=False, send_messages_in_threads=False),
+            guild.me: discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=True, manage_channels=True, manage_messages=True, embed_links=True, attach_files=True),
+        }
+
     category = await saved_league_channel(guild, "content_creators_category", discord.CategoryChannel)
     if category is None:
         category = discord.utils.get(guild.categories, name=CREATOR_CATEGORY)
     if category is None:
         category = await guild.create_category(
             CREATOR_CATEGORY,
-            overwrites=league_channel_overwrites(guild),
+            overwrites=creator_overwrites(),
             reason="PTW content creator setup",
         )
+    await category.edit(overwrites=creator_overwrites(), reason="Restrict to Content Creator role")
     sset(guild.id, "content_creators_category", category.id)
 
     operations = next(
@@ -3899,15 +3911,13 @@ async def build_creator_channels(guild):
         channel = await saved_league_channel(guild, key, discord.TextChannel)
         if channel is None:
             channel = next((item for item in category.text_channels if item.name in {name, plain_name}), None)
+        overwrites = creator_overwrites(discussion)
         if channel is None:
-            overwrites = league_channel_overwrites(guild, discussion=discussion)
-            if discussion:
-                audience = overwrites[guild.default_role]
-                audience.attach_files = True if guild.me.guild_permissions.attach_files else None
-                audience.embed_links = True if guild.me.guild_permissions.embed_links else None
             channel = await guild.create_text_channel(
                 name, category=category, topic=topic, overwrites=overwrites, reason="PTW content creator setup",
             )
+        else:
+            await channel.edit(overwrites=overwrites, reason="Restrict to Content Creator role")
         sset(guild.id, key, channel.id)
         posts.append(channel)
     return posts
@@ -3925,6 +3935,8 @@ async def content_setup(interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             channels = await build_creator_channels(guild)
+        except ValueError as error:
+            return await interaction.followup.send(str(error), ephemeral=True)
         except discord.HTTPException as error:
             print(f"Content Creator setup error in guild {guild.id}: {error}")
             return await interaction.followup.send(
@@ -3933,8 +3945,8 @@ async def content_setup(interaction: discord.Interaction):
                 ephemeral=True,
             )
         lines = (
-            f"**Staff posts**\n{channels[0].mention} • {channels[1].mention}\n\n"
-            f"**Member posts**\n{channels[2].mention} • {channels[3].mention}"
+            f"**Read-only creator channels**\n{channels[0].mention} • {channels[1].mention}\n\n"
+            f"**Creator discussion**\n{channels[2].mention} • {channels[3].mention}"
         )
         await interaction.followup.send(embed=embed("🎬 PTW Content Creators", lines), ephemeral=True)
     finally:
