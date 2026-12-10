@@ -3871,10 +3871,9 @@ content = app_commands.guild_only(GatedGroup(name="content", description="PTW co
 content_setup_active: set[int] = set()
 
 
-async def build_creator_channels(guild):
-    creator = next((role for role in guild.roles if role.name.strip().casefold() == "content creator"), None)
-    if creator is None:
-        raise ValueError("Create the Content Creator role before running /content setup.")
+async def build_creator_channels(guild, creator):
+    if creator.is_default() or creator.managed or creator.guild.id != guild.id:
+        raise ValueError("Select the existing Content Creator role, not @everyone or a managed role.")
 
     def creator_overwrites(discussion=False):
         return {
@@ -3924,7 +3923,8 @@ async def build_creator_channels(guild):
 
 
 @content.command(name="setup", description="Create the PTW Content Creators category and channels")
-async def content_setup(interaction: discord.Interaction):
+@app_commands.describe(creator_role="Select your existing Content Creator role")
+async def content_setup(interaction: discord.Interaction, creator_role: discord.Role):
     guild = interaction.guild
     if not guild.me or not guild.me.guild_permissions.manage_channels:
         return await deny(interaction, "I need **Manage Channels** to set up the creator channels.")
@@ -3934,7 +3934,7 @@ async def content_setup(interaction: discord.Interaction):
     try:
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            channels = await build_creator_channels(guild)
+            channels = await build_creator_channels(guild, creator_role)
         except ValueError as error:
             return await interaction.followup.send(str(error), ephemeral=True)
         except discord.HTTPException as error:
