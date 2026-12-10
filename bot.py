@@ -214,7 +214,7 @@ COMMAND_LEVEL = {
     # Higher Staff: everything except admin commands
     "suspend": 3, "unsuspend": 3, "clearoffenses": 3, "admin deleteteam": 3, "admin rosterlock": 3,
     "playoffs start": 3, "playoffs cancel": 3,
-    "preseason start": 3,
+    "preseason start": 3, "content setup": 3,
     # Admin
     "purge": 4, "forcereverify": 4, "admin giverole": 4, "admin inviteboard": 3,  # every /setup command is admin too (see GatedGroup)
 }
@@ -3475,7 +3475,7 @@ preseason_setup_active: set[int] = set()
 preseason_bracket_locks: dict[int, asyncio.Lock] = {}
 
 
-async def saved_preseason_channel(guild, key, channel_type):
+async def saved_league_channel(guild, key, channel_type):
     channel_id = sget(guild.id, key)
     if not channel_id:
         return None
@@ -3488,7 +3488,7 @@ async def saved_preseason_channel(guild, key, channel_type):
     return channel if isinstance(channel, channel_type) else None
 
 
-def preseason_overwrites(guild, *, stage=False, discussion=False):
+def league_channel_overwrites(guild, *, stage=False, discussion=False):
     config = cfg(guild.id)
     verified = guild.get_role(config["verified_role"] or 0)
     everyone = guild.default_role
@@ -3537,14 +3537,14 @@ def preseason_overwrites(guild, *, stage=False, discussion=False):
 
 
 async def build_preseason(guild):
-    category = await saved_preseason_channel(guild, "preseason_category", discord.CategoryChannel)
+    category = await saved_league_channel(guild, "preseason_category", discord.CategoryChannel)
     if category is None:
         category = discord.utils.get(guild.categories, name=PRESEASON_CATEGORY)
     if category is None:
         category = discord.utils.get(guild.categories, name="PRESEASON")
     if category is None:
         category = await guild.create_category(
-            PRESEASON_CATEGORY, overwrites=preseason_overwrites(guild), reason="PTW preseason setup",
+            PRESEASON_CATEGORY, overwrites=league_channel_overwrites(guild), reason="PTW preseason setup",
         )
     elif category.name != PRESEASON_CATEGORY:
         category = await category.edit(name=PRESEASON_CATEGORY, reason="PTW preseason layout")
@@ -3558,7 +3558,7 @@ async def build_preseason(guild):
         await category.move(before=operations, reason="PTW preseason category placement")
     channels = []
     for name, topic in PRESEASON_TEXT.items():
-        channel = await saved_preseason_channel(guild, name, discord.TextChannel)
+        channel = await saved_league_channel(guild, name, discord.TextChannel)
         if channel is None:
             channel = discord.utils.get(category.text_channels, name=name)
         display_name = f"{PRESEASON_ICONS[name]}・{name}"
@@ -3566,12 +3566,12 @@ async def build_preseason(guild):
             channel = discord.utils.get(category.text_channels, name=display_name)
         discussion = name == PRESEASON_DISCUSSION
         if channel is None and discussion:
-            channel = await saved_preseason_channel(guild, "preseason-schedule", discord.TextChannel)
+            channel = await saved_league_channel(guild, "preseason-schedule", discord.TextChannel)
             if channel is None:
                 channel = discord.utils.get(category.text_channels, name="preseason-schedule")
         if channel is None:
             channel = await guild.create_text_channel(
-                display_name, category=category, topic=topic, overwrites=preseason_overwrites(guild, discussion=discussion),
+                display_name, category=category, topic=topic, overwrites=league_channel_overwrites(guild, discussion=discussion),
                 reason="PTW preseason setup",
             )
         elif discussion:
@@ -3596,14 +3596,14 @@ async def build_preseason(guild):
         channels.append(channel)
         await channel.move(**({"after": channels[-2]} if len(channels) > 1 else {"beginning": True}), category=category, reason="PTW preseason channel order")
 
-    stage = await saved_preseason_channel(guild, "preseason_stage", discord.StageChannel)
+    stage = await saved_league_channel(guild, "preseason_stage", discord.StageChannel)
     if stage is None:
         stage = discord.utils.get(category.stage_channels, name=PRESEASON_STAGE)
     if stage is None:
         stage = discord.utils.get(category.stage_channels, name="Preseason Stage") or discord.utils.get(category.stage_channels, name="🎙️ Preseason Stage")
     if stage is None and "COMMUNITY" in guild.features:
         stage = await guild.create_stage_channel(
-            PRESEASON_STAGE, category=category, overwrites=preseason_overwrites(guild, stage=True),
+            PRESEASON_STAGE, category=category, overwrites=league_channel_overwrites(guild, stage=True),
             reason="PTW preseason setup",
         )
     elif stage is not None and stage.name != PRESEASON_STAGE:
@@ -3749,7 +3749,7 @@ async def post_preseason(interaction, channel_name, announcement, teams=()):
     guild = interaction.guild
     await interaction.response.defer(ephemeral=True)
     try:
-        channel = await saved_preseason_channel(guild, channel_name, discord.TextChannel)
+        channel = await saved_league_channel(guild, channel_name, discord.TextChannel)
         if channel is None:
             return await interaction.followup.send("Run /preseason start first.", ephemeral=True)
         roles, users = [], []
@@ -3839,7 +3839,7 @@ async def preseason_score(
     await post_preseason(interaction, "preseason-scores", announcement, teams)
     if updated:
         try:
-            channel = await saved_preseason_channel(guild, PRESEASON_BRACKET, discord.TextChannel)
+            channel = await saved_league_channel(guild, PRESEASON_BRACKET, discord.TextChannel)
             if channel is not None:
                 await publish_preseason_bracket(guild, channel)
                 return
@@ -3856,6 +3856,94 @@ async def preseason_announce(interaction: discord.Interaction, message: app_comm
 
 
 bot.tree.add_command(preseason)
+
+
+# ----------------------------- Content Creators -----------------------------
+
+CREATOR_CATEGORY = "🎬 ┃ CONTENT CREATORS"
+CREATOR_CHANNELS = (
+    ("📢・creator-announcements", "Official PTW creator updates, events and collaboration opportunities.", False),
+    ("📚・creator-resources", "PTW branding, recording guides and creator resources from staff.", False),
+    ("🎥・creator-showcase", "Share PTW game clips, highlights, streams and videos.", True),
+    ("💬・creator-chat", "Discuss content ideas, find collaborators and coordinate recordings.", True),
+)
+content = app_commands.guild_only(GatedGroup(name="content", description="PTW content creator tools"))
+content_setup_active: set[int] = set()
+
+
+async def build_creator_channels(guild):
+    category = await saved_league_channel(guild, "content_creators_category", discord.CategoryChannel)
+    if category is None:
+        category = discord.utils.get(guild.categories, name=CREATOR_CATEGORY)
+    if category is None:
+        category = await guild.create_category(
+            CREATOR_CATEGORY,
+            overwrites=league_channel_overwrites(guild),
+            reason="PTW content creator setup",
+        )
+    sset(guild.id, "content_creators_category", category.id)
+
+    operations = next(
+        (item for item in guild.categories if item.name.upper().endswith("LEAGUE OPERATIONS")), None,
+    )
+    if operations is not None:
+        ordered = guild.categories
+        following = discord.utils.find(lambda pair: pair[0].id == operations.id, zip(ordered, ordered[1:]))
+        if following is None or following[1].id != category.id:
+            await category.move(after=operations, reason="PTW content creator category placement")
+
+    posts = []
+    for name, topic, discussion in CREATOR_CHANNELS:
+        plain_name = name.split("・", 1)[1]
+        key = f"content_{plain_name}"
+        channel = await saved_league_channel(guild, key, discord.TextChannel)
+        if channel is None:
+            channel = next((item for item in category.text_channels if item.name in {name, plain_name}), None)
+        if channel is None:
+            overwrites = league_channel_overwrites(guild, discussion=discussion)
+            if discussion:
+                audience = overwrites[guild.default_role]
+                audience.attach_files = True if guild.me.guild_permissions.attach_files else None
+                audience.embed_links = True if guild.me.guild_permissions.embed_links else None
+            channel = await guild.create_text_channel(
+                name, category=category, topic=topic, overwrites=overwrites, reason="PTW content creator setup",
+            )
+        sset(guild.id, key, channel.id)
+        posts.append(channel)
+    return posts
+
+
+@content.command(name="setup", description="Create the PTW Content Creators category and channels")
+async def content_setup(interaction: discord.Interaction):
+    guild = interaction.guild
+    if not guild.me or not guild.me.guild_permissions.manage_channels:
+        return await deny(interaction, "I need **Manage Channels** to set up the creator channels.")
+    if guild.id in content_setup_active:
+        return await deny(interaction, "Content Creator setup is already running.")
+    content_setup_active.add(guild.id)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            channels = await build_creator_channels(guild)
+        except discord.HTTPException as error:
+            print(f"Content Creator setup error in guild {guild.id}: {error}")
+            return await interaction.followup.send(
+                "I couldn't finish setting up the creator channels. Check my channel permissions "
+                "and rerun /content setup to finish the remaining channels.",
+                ephemeral=True,
+            )
+        lines = (
+            f"**Staff posts**\n{channels[0].mention} • {channels[1].mention}\n\n"
+            f"**Member posts**\n{channels[2].mention} • {channels[3].mention}"
+        )
+        await interaction.followup.send(embed=embed("🎬 PTW Content Creators", lines), ephemeral=True)
+    finally:
+        content_setup_active.discard(guild.id)
+
+
+bot.tree.add_command(content)
+
+
 
 
 async def after_war_final(guild: discord.Guild, war_id: int):
