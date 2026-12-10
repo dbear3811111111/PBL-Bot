@@ -214,7 +214,7 @@ COMMAND_LEVEL = {
     # Higher Staff: everything except admin commands
     "suspend": 3, "unsuspend": 3, "clearoffenses": 3, "admin deleteteam": 3, "admin rosterlock": 3,
     "playoffs start": 3, "playoffs cancel": 3,
-    "preseason setup": 3,
+    "preseason start": 3,
     # Admin
     "purge": 4, "forcereverify": 4, "admin giverole": 4, "admin inviteboard": 3,  # every /setup command is admin too (see GatedGroup)
 }
@@ -3458,15 +3458,20 @@ bot.tree.add_command(playoffs)
 
 # -------------------------------- Preseason --------------------------------
 
-PRESEASON_CATEGORY = "🏀 ┃ PRESEASON"
-PRESEASON_STAGE = "🎙️ Preseason Stage"
+PRESEASON_CATEGORY = "PRESEASON"
+PRESEASON_STAGE = "Preseason Stage"
+PRESEASON_DISCUSSION = "preseason-schedule-talk"
+PRESEASON_BRACKET = "preseason-bracket"
 PRESEASON_TEXT = {
-    "preseason-announcements": "PTW preseason updates, rules and reminders.",
-    "preseason-schedule": "Preseason matchups and tip-off times.",
-    "preseason-scores": "Preseason results posted by league staff.",
+    "preseason-announcements": "Official PTW preseason updates and league notices.",
+    PRESEASON_BRACKET: "The live six-team PTW preseason bracket.",
+    "scheduled-games": "Official preseason matchups and tip-off times. Staff post here using /preseason schedule.",
+    "preseason-scores": "Official preseason results posted by league staff.",
+    PRESEASON_DISCUSSION: "Discuss matchups, confirm availability and coordinate schedule changes.",
 }
 preseason = app_commands.guild_only(GatedGroup(name="preseason", description="PTW preseason"))
 preseason_setup_active: set[int] = set()
+preseason_bracket_locks: dict[int, asyncio.Lock] = {}
 
 
 async def saved_preseason_channel(guild, key, channel_type):
@@ -3482,7 +3487,7 @@ async def saved_preseason_channel(guild, key, channel_type):
     return channel if isinstance(channel, channel_type) else None
 
 
-def preseason_overwrites(guild, *, stage=False):
+def preseason_overwrites(guild, *, stage=False, discussion=False):
     config = cfg(guild.id)
     verified = guild.get_role(config["verified_role"] or 0)
     everyone = guild.default_role
@@ -3512,7 +3517,7 @@ def preseason_overwrites(guild, *, stage=False):
         return overwrites
 
     overwrites = {everyone: discord.PermissionOverwrite(
-        view_channel=audience_view, send_messages=False, create_public_threads=False,
+        view_channel=audience_view, send_messages=discussion, create_public_threads=False,
         create_private_threads=False, send_messages_in_threads=False,
     )}
     if verification_locked:
@@ -3523,6 +3528,10 @@ def preseason_overwrites(guild, *, stage=False):
     overwrites[guild.me] = discord.PermissionOverwrite(
         view_channel=True, send_messages=True, embed_links=True, read_message_history=True,
     )
+    if discussion:
+        suspended = guild.get_role(config["suspended_role"] or 0)
+        if suspended:
+            overwrites[suspended] = discord.PermissionOverwrite(send_messages=False, send_messages_in_threads=False)
     return overwrites
 
 
@@ -3531,9 +3540,13 @@ async def build_preseason(guild):
     if category is None:
         category = discord.utils.get(guild.categories, name=PRESEASON_CATEGORY)
     if category is None:
+        category = discord.utils.get(guild.categories, name="🏀 ┃ PRESEASON")
+    if category is None:
         category = await guild.create_category(
             PRESEASON_CATEGORY, overwrites=preseason_overwrites(guild), reason="PTW preseason setup",
         )
+    elif category.name == "🏀 ┃ PRESEASON":
+        category = await category.edit(name=PRESEASON_CATEGORY, reason="PTW preseason layout")
     sset(guild.id, "preseason_category", category.id)
 
     channels = []
@@ -3541,29 +3554,134 @@ async def build_preseason(guild):
         channel = await saved_preseason_channel(guild, name, discord.TextChannel)
         if channel is None:
             channel = discord.utils.get(category.text_channels, name=name)
+        discussion = name == PRESEASON_DISCUSSION
+        if channel is None and discussion:
+            channel = await saved_preseason_channel(guild, "preseason-schedule", discord.TextChannel)
+            if channel is None:
+                channel = discord.utils.get(category.text_channels, name="preseason-schedule")
         if channel is None:
             channel = await guild.create_text_channel(
-                name, category=category, topic=topic, overwrites=preseason_overwrites(guild),
+                name, category=category, topic=topic, overwrites=preseason_overwrites(guild, discussion=discussion),
                 reason="PTW preseason setup",
             )
+        elif discussion:
+            everyone = guild.default_role
+            overwrites = channel.overwrites
+            audience = channel.overwrites_for(everyone)
+            audience.send_messages = True
+            overwrites[everyone] = audience
+            suspended = guild.get_role(cfg(guild.id)["suspended_role"] or 0)
+            if suspended:
+                restriction = channel.overwrites_for(suspended)
+                restriction.send_messages = False
+                restriction.send_messages_in_threads = False
+                overwrites[suspended] = restriction
+            if channel.name != name or channel.topic != topic or overwrites != channel.overwrites:
+                channel = await channel.edit(
+                    name=name, topic=topic, overwrites=overwrites, reason="PTW preseason schedule discussion",
+                )
+        elif channel.topic != topic:
+            channel = await channel.edit(topic=topic, reason="PTW preseason layout")
         sset(guild.id, name, channel.id)
         channels.append(channel)
 
     stage = await saved_preseason_channel(guild, "preseason_stage", discord.StageChannel)
     if stage is None:
         stage = discord.utils.get(category.stage_channels, name=PRESEASON_STAGE)
+    if stage is None:
+        stage = discord.utils.get(category.stage_channels, name="🎙️ Preseason Stage")
     if stage is None and "COMMUNITY" in guild.features:
         stage = await guild.create_stage_channel(
             PRESEASON_STAGE, category=category, overwrites=preseason_overwrites(guild, stage=True),
             reason="PTW preseason setup",
         )
+    elif stage is not None and stage.name == "🎙️ Preseason Stage":
+        stage = await stage.edit(name=PRESEASON_STAGE, reason="PTW preseason layout")
     if stage is not None:
         sset(guild.id, "preseason_stage", stage.id)
     return channels, stage
 
 
-@preseason.command(name="setup", description="Set up the PTW preseason channels and stage")
-async def preseason_setup(interaction: discord.Interaction):
+def load_preseason_bracket(guild_id):
+    season = cfg(guild_id)["season"]
+    stored = sget_text(guild_id, f"preseason_bracket_{season}")
+    return season, json.loads(stored) if stored else None
+
+
+def save_preseason_bracket(guild_id, season, bracket):
+    sset_text(guild_id, f"preseason_bracket_{season}", json.dumps(bracket))
+
+
+def preseason_matches(bracket):
+    ids = [team_id for team_id, _ in bracket["seeds"]]
+    matches = {}
+    winners = {}
+
+    def add(name, home, away):
+        score = bracket["scores"].get(name)
+        matches[name] = (home, away, score)
+        winners[name] = (home if score[0] > score[1] else away) if score is not None else None
+
+    add("Quarterfinal 1", ids[2], ids[5])
+    add("Quarterfinal 2", ids[3], ids[4])
+    add("Semifinal 1", ids[0], winners["Quarterfinal 2"])
+    add("Semifinal 2", ids[1], winners["Quarterfinal 1"])
+    add("Final", winners["Semifinal 1"], winners["Semifinal 2"])
+    return matches, winners["Final"]
+
+
+def preseason_bracket_embed(season, bracket):
+    matches, champion = preseason_matches(bracket)
+    teams = {
+        team_id: f"#{seed} {discord.utils.escape_markdown(label)}"
+        for seed, (team_id, label) in enumerate(bracket["seeds"], 1)
+    }
+    e = embed(
+        f"Season {season} Preseason Bracket",
+        "Six teams seeded from the PTW power rankings across all divisions. "
+        "Seeds #1 and #2 have a first-round bye.",
+    )
+    waiting = {
+        "Semifinal 1": ("", "Winner of Quarterfinal 2"),
+        "Semifinal 2": ("", "Winner of Quarterfinal 1"),
+        "Final": ("Winner of Semifinal 1", "Winner of Semifinal 2"),
+    }
+    for name, (home, away, score) in matches.items():
+        home_placeholder, away_placeholder = waiting.get(name, ("", ""))
+        home_label = teams.get(home, home_placeholder)
+        away_label = teams.get(away, away_placeholder)
+        result = f"**{home_label}** · {score[0]}–{score[1]} · **{away_label}**" if score is not None else (
+            f"**{home_label}** vs **{away_label}**"
+        )
+        e.add_field(name=name, value=result, inline=False)
+    if champion is not None:
+        e.add_field(name="Preseason Champion", value=f"🏆 **{teams[champion]}**", inline=False)
+    e.set_footer(text="Bracket updates when staff post results with /preseason score")
+    return e
+
+
+async def publish_preseason_bracket(guild, channel):
+    async with preseason_bracket_locks.setdefault(guild.id, asyncio.Lock()):
+        season, state = load_preseason_bracket(guild.id)
+        if state is None:
+            return None
+        key = f"preseason_bracket_message_{season}"
+        message_id = sget(guild.id, key)
+        bracket_embed = preseason_bracket_embed(season, state)
+        if message_id:
+            try:
+                message = await channel.fetch_message(message_id)
+            except discord.NotFound:
+                pass
+            else:
+                return await message.edit(embed=bracket_embed)
+        message = await channel.send(embed=bracket_embed, allowed_mentions=discord.AllowedMentions.none())
+        sset(guild.id, key, message.id)
+        return message
+
+
+@preseason.command(name="start", description="Create the preseason channels and seed a six-team bracket")
+async def preseason_start(interaction: discord.Interaction):
     guild = interaction.guild
     if not guild.me or not guild.me.guild_permissions.manage_channels:
         return await deny(interaction, "I need **Manage Channels** to set up preseason.")
@@ -3574,11 +3692,24 @@ async def preseason_setup(interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             channels, stage = await build_preseason(guild)
+            season, bracket = load_preseason_bracket(guild.id)
+            if bracket is None:
+                ranked = overall_ranking(guild.id)
+                if len(ranked) >= 6:
+                    bracket = {
+                        "seeds": [[team["id"], crew_label(team)] for team, _, _, _ in ranked[:6]],
+                        "scores": {},
+                    }
+                    save_preseason_bracket(guild.id, season, bracket)
+            bracket_message = None
+            if bracket is not None:
+                bracket_channel = await saved_preseason_channel(guild, PRESEASON_BRACKET, discord.TextChannel)
+                bracket_message = await publish_preseason_bracket(guild, bracket_channel)
         except discord.HTTPException as error:
             print(f"Preseason setup error in guild {guild.id}: {error}")
             return await interaction.followup.send(
                 "Preseason setup could not finish. Check my channel permissions, then run "
-                "/preseason setup again to finish the remaining channels.", ephemeral=True,
+                "/preseason start again to finish the channels or refresh the bracket.", ephemeral=True,
             )
         links = [channel.mention for channel in channels]
         if stage is not None:
@@ -3586,11 +3717,16 @@ async def preseason_setup(interaction: discord.Interaction):
         lines = [
             *links,
             "",
-            "Use `/preseason schedule`, `/preseason score` and `/preseason announce` to post updates.",
+            "Use `/preseason schedule` for official matchups. Members can coordinate in schedule talk.",
+            "Use `/preseason score` and `/preseason announce` for official updates.",
             "Regular transactions and score reporting keep their current settings.",
         ]
         if stage is None:
             lines.append("Enable Community in Server Settings and rerun this command to add the Stage.")
+        if bracket is None:
+            lines.append(f"The channels are ready. The bracket needs six teams, and the rankings currently have {len(ranked)}.")
+        elif bracket_message is not None:
+            lines.append(f"[Open the six-team bracket]({bracket_message.jump_url})")
         await interaction.followup.send(embed=embed("🏀 PTW Preseason is ready", "\n".join(lines)), ephemeral=True)
     finally:
         preseason_setup_active.discard(guild.id)
@@ -3602,7 +3738,7 @@ async def post_preseason(interaction, channel_name, announcement):
     try:
         channel = await saved_preseason_channel(guild, channel_name, discord.TextChannel)
         if channel is None:
-            return await interaction.followup.send("Run /preseason setup first.", ephemeral=True)
+            return await interaction.followup.send("Run /preseason start first.", ephemeral=True)
         await channel.send(embed=announcement, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException as error:
         print(f"Preseason posting error in guild {guild.id}: {error}")
@@ -3617,10 +3753,10 @@ def preseason_teams(interaction, home, away):
     teams = (crew_by_name(interaction.guild_id, home), crew_by_name(interaction.guild_id, away))
     if not all(teams) or teams[0]["id"] == teams[1]["id"]:
         return None
-    return tuple(crew_label(team) for team in teams)
+    return teams
 
 
-@preseason.command(name="schedule", description="Post a matchup in the preseason schedule")
+@preseason.command(name="schedule", description="Post an official matchup in scheduled-games")
 @app_commands.autocomplete(home=crew_autocomplete, away=crew_autocomplete)
 @app_commands.describe(when="Tip-off time, including the time zone")
 async def preseason_schedule(
@@ -3629,8 +3765,10 @@ async def preseason_schedule(
     teams = preseason_teams(interaction, home, away)
     if teams is None:
         return await deny(interaction, "Choose two different PTW teams.")
-    announcement = embed("📅 Preseason Matchup", f"**{teams[0]}** vs **{teams[1]}**\nTip-off: {when}")
-    await post_preseason(interaction, "preseason-schedule", announcement)
+    announcement = embed(
+        "📅 Preseason Matchup", f"**{crew_label(teams[0])}** vs **{crew_label(teams[1])}**\nTip-off: {when}",
+    )
+    await post_preseason(interaction, "scheduled-games", announcement)
 
 
 @preseason.command(name="score", description="Post a preseason result")
@@ -3642,10 +3780,41 @@ async def preseason_score(
     teams = preseason_teams(interaction, home, away)
     if teams is None:
         return await deny(interaction, "Choose two different PTW teams.")
+    guild = interaction.guild
+    season, bracket = load_preseason_bracket(guild.id)
+    updated = False
+    if bracket is not None:
+        matches, _ = preseason_matches(bracket)
+        submitted_home, submitted_away = (team["id"] for team in teams)
+        for match, (bracket_home, bracket_away, score) in matches.items():
+            if {bracket_home, bracket_away} != {submitted_home, submitted_away}:
+                continue
+            if score is not None:
+                return await deny(interaction, f"{match} already has a recorded bracket result.")
+            if home_score == away_score:
+                return await deny(interaction, "A bracket game needs a winner.")
+            bracket["scores"][match] = (
+                [home_score, away_score] if submitted_home == bracket_home else [away_score, home_score]
+            )
+            save_preseason_bracket(guild.id, season, bracket)
+            updated = True
+            break
     announcement = embed(
-        "🏀 Preseason Result", f"**{teams[0]} {home_score} – {away_score} {teams[1]}**", COLOR_GOOD,
+        "🏀 Preseason Result", f"**{crew_label(teams[0])} {home_score} – {away_score} {crew_label(teams[1])}**",
+        COLOR_GOOD,
     )
     await post_preseason(interaction, "preseason-scores", announcement)
+    if updated:
+        try:
+            channel = await saved_preseason_channel(guild, PRESEASON_BRACKET, discord.TextChannel)
+            if channel is not None:
+                await publish_preseason_bracket(guild, channel)
+                return
+        except discord.HTTPException as error:
+            print(f"Preseason bracket refresh error in guild {guild.id}: {error}")
+        await interaction.followup.send(
+            "Bracket result saved. Run /preseason start to refresh the bracket post.", ephemeral=True,
+        )
 
 
 @preseason.command(name="announce", description="Post an update in the preseason announcements channel")
