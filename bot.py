@@ -216,7 +216,7 @@ COMMAND_LEVEL = {
     # Higher Staff: everything except admin commands
     "suspend": 3, "unsuspend": 3, "clearoffenses": 3, "admin deleteteam": 3, "admin rosterlock": 3,
     "playoffs start": 3, "playoffs cancel": 3,
-    "preseason start": 3, "content setup": 3,
+    "preseason start": 3, "preseason finalist award": 3, "content setup": 3, "referee": 3, "streamer": 3,
     # Admin
     "purge": 4, "forcereverify": 4, "admin giverole": 4, "admin inviteboard": 3,  # every /setup command is admin too (see GatedGroup)
 }
@@ -3012,6 +3012,13 @@ async def setup_bail(interaction: discord.Interaction, offense: Optional[app_com
 
 # -------------------------------- Tickets ---------------------------------
 
+PLAYOFF_CREWS = {
+    "referee": ("🏁", "Referee", "referee-applications", "referee-chat"),
+    "streamer": ("🎥", "Streamer", "streamer-applications", "streamer-chat"),
+}
+playoff_application_active: set[tuple[int, int, str]] = set()
+playoff_approval_active: set[int] = set()
+
 TICKET_KINDS = {
     "help":    ("🆘", "General Help"),
     "report":  ("🚨", "Report a Player"),
@@ -3021,6 +3028,7 @@ TICKET_KINDS = {
     "bail":    ("💸", "Suspension Appeal"),
     "bailpay": ("💵", "Bail Payment"),
     "clearoff": ("🧹", "Clear Offenses Payment"),
+    **{kind: (emoji, f"{label} Application") for kind, (emoji, label, _, _) in PLAYOFF_CREWS.items()},
 }
 
 
@@ -3043,6 +3051,10 @@ class TicketModal(discord.ui.Modal):
                      ("color2", "Second gradient color (optional)", False),
                      ("details", "Anything else staff should know?", True)],
             "bail": [("details", "Why should your suspension be lifted?", True)],
+            "referee": [("roblox", "Roblox username", False), ("availability", "Availability and time zone", True),
+                        ("details", "Ref experience and PTW rules knowledge", True)],
+            "streamer": [("roblox", "Roblox username", False), ("availability", "Availability and time zone", True),
+                         ("details", "Streaming experience and channel link", True)],
             "clearoff": [("cashapp", "Your Cash App $cashtag or name", False),
                          ("amount", "How much did you send?", False),
                          ("details", "Anything else? (paste a payment screenshot link)", True)],
@@ -3061,7 +3073,67 @@ class TicketModal(discord.ui.Modal):
     async def on_submit(self, interaction: discord.Interaction):
         data = {k: v.value for k, v in self.fields.items()}
         data.update(self.extra)
-        await open_ticket(interaction, self.kind, data)
+        if self.kind in PLAYOFF_CREWS:
+            await submit_playoff_application(interaction, self.kind, data)
+        else:
+            await open_ticket(interaction, self.kind, data)
+
+
+def playoff_crew_role(guild, kind):
+    return guild.get_role(sget(guild.id, f"playoff_{kind}_role") or 0)
+
+
+def playoff_application_error(interaction, kind):
+    guild = interaction.guild
+    if not guild or interaction.channel_id != sget(guild.id, f"playoff_{kind}_applications"):
+        return "Use the Apply button in the current playoff application channel."
+    role = playoff_crew_role(guild, kind)
+    if role is None:
+        return "Staff need to finish setting up this application first."
+    if interaction.user.get_role(role.id):
+        return f"You already have the {role.name} role."
+    if not guild.me or not guild.me.guild_permissions.manage_channels:
+        return "I need Manage Channels to open your private application ticket."
+    return None
+
+
+async def submit_playoff_application(interaction, kind, data):
+    error = playoff_application_error(interaction, kind)
+    if error:
+        return await deny(interaction, error)
+    guild, user = interaction.guild, interaction.user
+    key = (guild.id, user.id, kind)
+    if key in playoff_application_active:
+        return await deny(interaction, "Your application is already being opened.")
+    playoff_application_active.add(key)
+    try:
+        existing = q1("SELECT id, channel_id, data FROM tickets WHERE guild_id=? AND user_id=? AND kind=? "
+                      "AND status='open' ORDER BY id DESC LIMIT 1", *key)
+        if existing and existing["channel_id"]:
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            channel = guild.get_channel(existing["channel_id"])
+            if channel is None:
+                try:
+                    channel = await guild.fetch_channel(existing["channel_id"])
+                except discord.NotFound:
+                    pass
+            if channel:
+                if not sget(guild.id, f"playoff_application_message_{existing['id']}"):
+                    await post_ticket_opening(channel, existing["id"], user, kind, json.loads(existing["data"]))
+                return await interaction.followup.send(f"You already have an application open: {channel.mention}", ephemeral=True)
+        if existing:
+            run("UPDATE tickets SET status='closed' WHERE id=?", existing["id"])
+        await open_ticket(interaction, kind, data)
+    except discord.HTTPException as exc:
+        logging.getLogger("ptw.playoffs").warning("Could not open %s application in guild %s: HTTP %s",
+                                                 kind, guild.id, exc.status)
+        message = "I couldn't finish opening your application. Try the Apply button again in a moment."
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await deny(interaction, message)
+    finally:
+        playoff_application_active.discard(key)
 
 
 async def ticket_category(guild: discord.Guild):
@@ -3080,7 +3152,8 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
     existing = q1("SELECT * FROM tickets WHERE guild_id=? AND user_id=? AND kind=? AND status='open'", g.id, user.id, kind)
     if existing and g.get_channel(existing["channel_id"]):
         return await interaction.response.send_message(f"You already have one open: <#{existing['channel_id']}>", ephemeral=True)
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    if not interaction.response.is_done():
+        await interaction.response.defer(ephemeral=True, thinking=True)
     emoji, label = TICKET_KINDS[kind]
     cat = await ticket_category(g)
     staff = g.get_role(cfg(g.id)["staff_role"] or 0)
@@ -3094,11 +3167,25 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
     tid = run("INSERT INTO tickets (guild_id, user_id, kind, data, status, created_at) VALUES (?,?,?,?, 'open', ?)",
               g.id, user.id, kind, json.dumps(data), now())
     name = f"{emoji}・{kind}-{tid:04d}-{user.name}"[:95]
-    ch = await g.create_text_channel(name, category=cat, overwrites=ow, topic=f"{label} ticket for {user} (#{tid})",
-                                     reason="Ticket opened")
+    try:
+        ch = await g.create_text_channel(name, category=cat, overwrites=ow, topic=f"{label} ticket for {user} (#{tid})",
+                                         reason="Ticket opened")
+    except discord.HTTPException:
+        if kind in PLAYOFF_CREWS:
+            run("UPDATE tickets SET status='closed' WHERE id=?", tid)
+        raise
     run("UPDATE tickets SET channel_id=? WHERE id=?", ch.id, tid)
+    await post_ticket_opening(ch, tid, user, kind, data)
+    await modlog(g, embed(f"🎫 Ticket #{tid} opened", f"{label} by {user.mention} → {ch.mention}"))
+    await interaction.followup.send(f"Your ticket is open: {ch.mention}", ephemeral=True)
+
+
+async def post_ticket_opening(ch, tid, user, kind, data):
+    g = ch.guild
+    emoji, label = TICKET_KINDS[kind]
     pretty = {"details": "Details", "who": "Reported player", "war": "War #", "name": "Team name", "tag": "Tag", "color": "Color", "color2": "Second color",
-              "cashapp": "Cash App", "amount": "Amount sent", "clear": "Offenses to clear"}
+              "cashapp": "Cash App", "amount": "Amount sent", "clear": "Offenses to clear",
+              "roblox": "Roblox username", "availability": "Availability and time zone"}
     e = embed(f"{emoji} {label} — Ticket #{tid}", f"Opened by {user.mention}\nStaff will be with you soon.")
     for k, v in data.items():
         if v:
@@ -3115,6 +3202,8 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
     items = [("🙋 Claim", f"cw:ticket:claim:{tid}", discord.ButtonStyle.secondary)]
     if kind == "team":
         items.append(("✅ Approve Team", f"cw:ticket:approve:{tid}", discord.ButtonStyle.success))
+    if kind in PLAYOFF_CREWS:
+        items.append(("✅ Approve Application", f"cw:ticket:crewapprove:{tid}", discord.ButtonStyle.success))
     if kind in ("bail", "bailpay"):
         items.append(("🔓 Lift Suspension", f"cw:ticket:unsuspend:{tid}", discord.ButtonStyle.success))
     if kind == "clearoff":
@@ -3124,14 +3213,19 @@ async def open_ticket(interaction: discord.Interaction, kind: str, data: dict):
         e.add_field(name="Staff", value=f"Check **{cashtag(g.id)}** for the payment, then click Clear Offenses.", inline=False)
         items.append(("🧹 Clear Offenses", f"cw:ticket:clearoff:{tid}", discord.ButtonStyle.success))
     items.append(("🔒 Close", f"cw:ticket:close:{tid}", discord.ButtonStyle.danger))
-    await ch.send(content=f"{user.mention} {staff_role_mention(g)}", embed=e, view=buttons(*items),
-                  allowed_mentions=discord.AllowedMentions(users=True, roles=True))
-    await modlog(g, embed(f"🎫 Ticket #{tid} opened", f"{label} by {user.mention} → {ch.mention}"))
-    await interaction.followup.send(f"Your ticket is open: {ch.mention}", ephemeral=True)
+    message = await ch.send(content=f"{user.mention} {staff_role_mention(g)}", embed=e, view=buttons(*items),
+                            allowed_mentions=discord.AllowedMentions(users=True, roles=True))
+    if kind in PLAYOFF_CREWS:
+        sset(g.id, f"playoff_application_message_{tid}", message.id)
 
 
 async def on_panel(interaction: discord.Interaction, parts):
     kind = parts[2]
+    if kind in PLAYOFF_CREWS:
+        error = playoff_application_error(interaction, kind)
+        if error:
+            return await deny(interaction, error)
+        return await interaction.response.send_modal(TicketModal(kind))
     if kind in ("bail", "bailinfo", "bailpay") and not is_suspended(interaction.guild_id, interaction.user.id):
         return await deny(interaction, "You're not suspended, so there's nothing to appeal or pay 🙂")
     if kind == "clearinfo":
@@ -3172,11 +3266,15 @@ async def on_panel(interaction: discord.Interaction, parts):
 
 async def on_ticket(interaction: discord.Interaction, parts):
     action, tid = parts[2], int(parts[3])
-    t = q1("SELECT * FROM tickets WHERE id=?", tid)
+    t = q1("SELECT * FROM tickets WHERE id=? AND guild_id=? AND channel_id=?",
+           tid, interaction.guild_id, interaction.channel_id)
     g = interaction.guild
     if not t or t["status"] != "open":
         return await deny(interaction, "This ticket is already closed.")
     staff = is_staff(interaction.user)
+
+    if action == "crewapprove":
+        return await approve_playoff_application(interaction, t)
 
     if action == "claim":
         if not staff:
@@ -3226,6 +3324,8 @@ async def on_ticket(interaction: discord.Interaction, parts):
     if action == "close":
         if not staff and interaction.user.id != t["user_id"]:
             return await deny(interaction, "You can't close this ticket.")
+        if tid in playoff_approval_active:
+            return await deny(interaction, "Let the approval finish before closing this application.")
         run("UPDATE tickets SET status='closed' WHERE id=?", tid)
         await interaction.response.send_message(embed=embed("🔒 Closing", "This ticket will be deleted in 5 seconds.", COLOR_BAD))
         ch = interaction.channel
@@ -3247,6 +3347,48 @@ async def on_ticket(interaction: discord.Interaction, parts):
             await ch.delete(reason=f"Ticket #{tid} closed")
         except discord.HTTPException:
             pass
+
+
+async def approve_playoff_application(interaction, ticket):
+    kind = ticket["kind"]
+    if kind not in PLAYOFF_CREWS or not has_level(interaction.user, 2):
+        return await deny(interaction, "You need 🛡️ Staff or higher to approve playoff applications.")
+    data = json.loads(ticket["data"])
+    if data.get("approved_by"):
+        return await deny(interaction, "This application has already been approved.")
+    guild = interaction.guild
+    role = playoff_crew_role(guild, kind)
+    if (role is None or role.permissions.value or not guild.me or not guild.me.guild_permissions.manage_roles
+            or not role.is_assignable()):
+        return await deny(interaction, f"Run /{kind} to check the bot permissions and crew role.")
+    tid = ticket["id"]
+    if tid in playoff_approval_active:
+        return await deny(interaction, "This application is already being reviewed.")
+    playoff_approval_active.add(tid)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            member = guild.get_member(ticket["user_id"]) or await guild.fetch_member(ticket["user_id"])
+            if not member.get_role(role.id):
+                await member.add_roles(role, reason=f"PTW playoff application #{tid} approved by {interaction.user.id}")
+        except discord.NotFound:
+            return await interaction.followup.send("The applicant or role is no longer in this server.", ephemeral=True)
+        except discord.HTTPException as exc:
+            logging.getLogger("ptw.playoffs").warning("Application %s approval failed: HTTP %s", tid, exc.status)
+            return await interaction.followup.send("I couldn't assign the role. Check my permissions and try again.", ephemeral=True)
+        data["approved_by"] = interaction.user.id
+        run("UPDATE tickets SET data=? WHERE id=?", json.dumps(data), tid)
+        chat_id = sget(guild.id, f"playoff_{kind}_chat")
+        message = f"✅ {member.mention} was approved for **{role.name}**."
+        if chat_id:
+            message += f" Your crew chat is <#{chat_id}>."
+        try:
+            await interaction.channel.send(message, allowed_mentions=discord.AllowedMentions(users=[member], roles=False))
+        except discord.HTTPException:
+            pass
+        await interaction.followup.send(f"Application approved. {member.mention} has the role.", ephemeral=True)
+    finally:
+        playoff_approval_active.discard(tid)
 
 
 # ------------------------------ Panels ------------------------------------
@@ -3346,7 +3488,9 @@ def staff_command_guide() -> discord.Embed:
                 "Approve team request tickets")
     e.add_field(name="⚔️ Higher Staff", inline=False, value=
                 "`/suspend` `/unsuspend` `/clearoffenses` • lift suspensions & clear offenses in bail tickets\n"
-                "`/admin deleteteam` • `/admin rosterlock` • `/playoffs start` `/playoffs cancel`")
+                "`/admin deleteteam` • `/admin rosterlock` • `/playoffs start` `/playoffs cancel`\n"
+                "`/referee` • `/streamer` to set up playoff applications and crew chats\n"
+                "`/preseason finalist award` to award the Season 1 playoff role")
     e.add_field(name="👑 Admin", inline=False, value=
                 "`/setup quick` `panels` `roles` `verification` `unverified` `banlock` `unlock` `channels` `staffrole` "
                 "`rosterlimit` `cooldown` `voidhours` `bail` `newseason`\n`/purge` • `/forcereverify`")
@@ -3744,6 +3888,9 @@ PRESEASON_ICONS = {"preseason-announcements": "📢", PRESEASON_BRACKET: "🏆",
 preseason = app_commands.guild_only(GatedGroup(name="preseason", description="PTW preseason"))
 preseason_setup_active: set[int] = set()
 preseason_bracket_locks: dict[int, asyncio.Lock] = {}
+preseason_finalist = app_commands.Group(name="finalist", description="Award the preseason playoff role", parent=preseason)
+preseason_award_active: set[int] = set()
+PRESEASON_FINALIST_ROLE = "preseason playoff finalist S1"
 
 
 async def saved_league_channel(guild, key, channel_type):
@@ -3884,14 +4031,24 @@ async def build_preseason(guild):
     return channels, stage
 
 
-def load_preseason_bracket(guild_id):
-    season = cfg(guild_id)["season"]
+def load_preseason_bracket(guild_id, season=None):
+    if season is None:
+        season = cfg(guild_id)["season"]
     stored = sget_text(guild_id, f"preseason_bracket_{season}")
     return season, json.loads(stored) if stored else None
 
 
 def save_preseason_bracket(guild_id, season, bracket):
     sset_text(guild_id, f"preseason_bracket_{season}", json.dumps(bracket))
+
+
+def preseason_roster_ids(guild_id, seeds):
+    team_ids = [team_id for team_id, _ in seeds]
+    placeholders = ",".join("?" for _ in team_ids)
+    return [row["user_id"] for row in q(
+        f"SELECT DISTINCT user_id FROM members WHERE guild_id=? AND crew_id IN ({placeholders}) ORDER BY user_id",
+        guild_id, *team_ids,
+    )]
 
 
 def preseason_matches(bracket):
@@ -3982,6 +4139,8 @@ async def preseason_start(interaction: discord.Interaction):
                         "seeds": [[team["id"], crew_label(team)] for team, _, _, _ in ranked[:6]],
                         "scores": {},
                     }
+                    if season == 1:
+                        bracket["finalist_user_ids"] = preseason_roster_ids(guild.id, bracket["seeds"])
                     save_preseason_bracket(guild.id, season, bracket)
             bracket_message = None
             if bracket is not None:
@@ -4126,6 +4285,80 @@ async def preseason_announce(interaction: discord.Interaction, message: app_comm
     await post_preseason(interaction, "preseason-announcements", embed("📢 Preseason Update", message))
 
 
+@preseason_finalist.command(name="award", description="Give the Season 1 playoff finalist role to the seeded team rosters")
+async def preseason_finalist_award(interaction: discord.Interaction):
+    guild = interaction.guild
+    if not guild.me or not guild.me.guild_permissions.manage_roles:
+        return await deny(interaction, "I need **Manage Roles** to award the finalist role.")
+    if guild.id in preseason_award_active:
+        return await deny(interaction, "The Season 1 award is already running.")
+    season, bracket = load_preseason_bracket(guild.id, season=1)
+    if not bracket or not bracket.get("seeds"):
+        return await deny(interaction, "I couldn't find a saved Season 1 preseason bracket.")
+    recipients = bracket.get("finalist_user_ids")
+    if recipients is None:
+        recipients = preseason_roster_ids(guild.id, bracket["seeds"])
+        if recipients:
+            bracket["finalist_user_ids"] = recipients
+            save_preseason_bracket(guild.id, season, bracket)
+    if not recipients:
+        return await deny(interaction, "I found no roster members for the Season 1 preseason bracket.")
+
+    preseason_award_active.add(guild.id)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        role_key = "preseason_finalist_role_1"
+        role = guild.get_role(sget(guild.id, role_key) or 0)
+        if role is None:
+            role = discord.utils.get(guild.roles, name=PRESEASON_FINALIST_ROLE)
+        if role is None:
+            try:
+                role = await guild.create_role(name=PRESEASON_FINALIST_ROLE, permissions=discord.Permissions.none(),
+                                               reason="PTW Season 1 preseason playoff finalists")
+            except discord.HTTPException as exc:
+                logging.getLogger("ptw.playoffs").warning("Could not create finalist role in guild %s: HTTP %s",
+                                                         guild.id, exc.status)
+                return await interaction.followup.send("I couldn't create the finalist role. Check Manage Roles and try again.",
+                                                       ephemeral=True)
+        if role.permissions.value or not role.is_assignable():
+            return await interaction.followup.send(
+                f"Keep **{role.name}** below my highest role and leave its server permissions empty.", ephemeral=True,
+            )
+        sset(guild.id, role_key, role.id)
+
+        awarded = already_had_role = unavailable = failed = 0
+        for user_id in recipients:
+            try:
+                member = guild.get_member(user_id) or await guild.fetch_member(user_id)
+            except discord.NotFound:
+                unavailable += 1
+                continue
+            except discord.HTTPException as exc:
+                logging.getLogger("ptw.playoffs").warning("Finalist member lookup failed for %s: HTTP %s", user_id, exc.status)
+                failed += 1
+                continue
+            if member.bot:
+                unavailable += 1
+            elif member.get_role(role.id):
+                already_had_role += 1
+            else:
+                try:
+                    await member.add_roles(role, reason="PTW Season 1 preseason playoff finalist")
+                    awarded += 1
+                except discord.HTTPException as exc:
+                    logging.getLogger("ptw.playoffs").warning("Finalist role assignment failed for %s: HTTP %s",
+                                                             user_id, exc.status)
+                    failed += 1
+        summary = (f"🏆 **{role.name}** • {len(bracket['seeds'])} seeded teams\n"
+                   f"Awarded: **{awarded}** • Already had it: **{already_had_role}**\n"
+                   f"Left the server or bot accounts: **{unavailable}** • Failed: **{failed}**")
+        if failed:
+            summary += "\nRun this command again to retry failed assignments."
+        await interaction.followup.send(summary, ephemeral=True)
+    finally:
+        preseason_award_active.discard(guild.id)
+
+
 bot.tree.add_command(preseason)
 
 
@@ -4225,6 +4458,116 @@ async def content_setup(interaction: discord.Interaction, creator_role: discord.
 
 
 bot.tree.add_command(content)
+
+
+# -------------------------- Playoff crew setup ---------------------------
+
+PLAYOFF_CREW_CATEGORY = "🏀 ┃ PRESEASON PLAYOFFS CREW"
+playoff_crew_setup_active: set[int] = set()
+
+
+async def build_playoff_crew(guild, kind):
+    emoji, label, applications_name, chat_name = PLAYOFF_CREWS[kind]
+    reason = f"PTW playoff {kind} setup"
+    role = playoff_crew_role(guild, kind)
+    if role is None:
+        role = await guild.create_role(name=f"PTW Playoff {label}", permissions=discord.Permissions.none(), reason=reason)
+        sset(guild.id, f"playoff_{kind}_role", role.id)
+    if role.permissions.value or not role.is_assignable():
+        raise ValueError(f"Keep the {role.name} role below my highest role and leave its server permissions empty.")
+
+    category = await saved_league_channel(guild, "playoff_crew_category", discord.CategoryChannel)
+    if category is None:
+        category = await guild.create_category(PLAYOFF_CREW_CATEGORY, overwrites=league_channel_overwrites(guild),
+                                               reason=reason)
+        sset(guild.id, "playoff_crew_category", category.id)
+
+    application_perms = league_channel_overwrites(guild)
+    crew_perms = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        role: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+        guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                              embed_links=True),
+    }
+    for staff_role in staff_roles_of(guild):
+        if not staff_role.is_default() and staff_role != role:
+            crew_perms[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True,
+                                                                read_message_history=True)
+
+    channels = []
+    for suffix, name, topic, overwrites in (
+        ("applications", applications_name, f"Apply to be a PTW playoff {kind}.", application_perms),
+        ("chat", chat_name, f"Private PTW playoff {kind} coordination.", crew_perms),
+    ):
+        key = f"playoff_{kind}_{suffix}"
+        channel = await saved_league_channel(guild, key, discord.TextChannel)
+        if channel is None:
+            channel = await guild.create_text_channel(name, category=category, topic=topic, overwrites=overwrites,
+                                                      reason=reason)
+            sset(guild.id, key, channel.id)
+        elif channel.overwrites != overwrites:
+            channel = await channel.edit(overwrites=overwrites, reason=reason)
+        channels.append(channel)
+
+    applications, chat = channels
+    panel_key = f"playoff_{kind}_apply_panel"
+    panel_id = sget(guild.id, panel_key)
+    panel = None
+    if panel_id:
+        try:
+            panel = await applications.fetch_message(panel_id)
+        except discord.NotFound:
+            pass
+    if panel is None:
+        panel = await applications.send(
+            embed=embed(f"{emoji} Playoff {label} Applications",
+                        f"Want to {('referee' if kind == 'referee' else 'stream')} PTW preseason playoff games? "
+                        "Click **Apply** to open a private application for staff to review."),
+            view=buttons(("Apply", f"cw:panel:{kind}", discord.ButtonStyle.primary)),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        sset(guild.id, panel_key, panel.id)
+    return applications, chat, role
+
+
+async def setup_playoff_crew(interaction, kind):
+    guild = interaction.guild
+    if not guild.me or not (guild.me.guild_permissions.manage_channels and guild.me.guild_permissions.manage_roles):
+        return await deny(interaction, "I need **Manage Channels** and **Manage Roles** to set up the playoff crew.")
+    if guild.id in playoff_crew_setup_active:
+        return await deny(interaction, "Playoff crew setup is already running.")
+    playoff_crew_setup_active.add(guild.id)
+    try:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            applications, chat, role = await build_playoff_crew(guild, kind)
+        except ValueError as exc:
+            return await interaction.followup.send(str(exc), ephemeral=True)
+        except discord.HTTPException as exc:
+            logging.getLogger("ptw.playoffs").warning("Could not finish %s setup in guild %s: HTTP %s",
+                                                     kind, guild.id, exc.status)
+            return await interaction.followup.send(
+                f"I couldn't finish setup. Check my channel and role permissions, then run /{kind} again.", ephemeral=True,
+            )
+        await interaction.followup.send(
+            f"✅ **{role.name}** is set up.\nApplications: {applications.mention}\nPrivate crew chat: {chat.mention}\n"
+            "Use **Approve Application** inside an application ticket to give the applicant their role.",
+            ephemeral=True,
+        )
+    finally:
+        playoff_crew_setup_active.discard(guild.id)
+
+
+@bot.tree.command(name="referee", description="Set up playoff referee applications and private crew chat")
+@app_commands.guild_only()
+async def referee_cmd(interaction: discord.Interaction):
+    await setup_playoff_crew(interaction, "referee")
+
+
+@bot.tree.command(name="streamer", description="Set up playoff streamer applications and private crew chat")
+@app_commands.guild_only()
+async def streamer_cmd(interaction: discord.Interaction):
+    await setup_playoff_crew(interaction, "streamer")
 
 
 
